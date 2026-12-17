@@ -1,0 +1,36 @@
+{
+  "description": "Check catalog properties independently of previous product names. Unobservable outcomes are outside this score. Avoided tags must be absent from every returned card, which does not imply safety.",
+  "reference": {
+    "multi_attr_indica_tropical_high_thc": {"category": "Indica", "min_thc": 20, "flavors": ["tropical"]},
+    "multi_attr_sativa_creativity_focus": {"category": "Sativa", "feelings": ["Creative", "Focused"]},
+    "multi_attr_high_cbd_anxiety": {"min_cbd": 7, "helps_with": ["Anxiety"], "flavors": ["citrus"]},
+    "multi_attr_pain_relief_no_sedation": {"helps_with": ["Pain"], "avoid_effects": ["Sleepy"]},
+    "es_indica_dormir_alto_thc": {"min_thc": 20, "feelings": ["Relaxed"], "helps_with": ["Insomnia"]},
+    "es_sativa_energetica_citrico": {"category": "Sativa", "feelings": ["Energetic"], "flavors": ["citrus"]},
+    "es_alivio_dolor_cronico": {"helps_with": ["Pain"], "avoid_effects": ["Paranoid"]},
+    "semantic_relax_after_work": {"feelings": ["Relaxed"]},
+    "semantic_beginner_mild": {"max_thc": 10},
+    "semantic_evening_unwind": {"feelings": ["Relaxed"]},
+    "negation_relaxing_not_sleepy": {"feelings": ["Relaxed"], "avoid_effects": ["Sleepy"]},
+    "negation_focused_no_anxiety": {"feelings": ["Focused"], "avoid_effects": ["Anxious"]}
+  },
+  "notes": {
+    "semantic_evening_unwind": "The catalog cannot establish next-day fogginess. Check relaxation only. Check any explicit analyzer exclusions separately.",
+    "es_indica_dormir_alto_thc": "The query does not request Indica despite the old case ID.",
+    "semantic_beginner_mild": "Uses the project's low THC threshold as a proxy for mild."
+  },
+  "additional": [
+    {"id": "effects_en", "language": "en", "query": "I want a strain that is both uplifting and energetic.", "criteria": {"feelings": ["Uplifted", "Energetic"]}},
+    {"id": "effects_es", "language": "es", "query": "Busco una variedad que me dé energía y creatividad.", "criteria": {"feelings": ["Energetic", "Creative"]}},
+    {"id": "two_flavors_en", "language": "en", "query": "Show me strains with both blueberry and citrus flavors.", "criteria": {"flavors": ["blueberry", "citrus"]}},
+    {"id": "two_flavors_es", "language": "es", "query": "Una variedad con sabores de limón y pino a la vez.", "criteria": {"flavors": ["lemon", "pine"]}},
+    {"id": "effects_exclude_es", "language": "es", "query": "Quiero relajación y felicidad pero sin sueño.", "criteria": {"feelings": ["Relaxed", "Happy"], "avoid_effects": ["Sleepy"]}},
+    {"id": "effects_exclude_en", "language": "en", "query": "I want focus and creativity but no anxiety or dizziness.", "criteria": {"feelings": ["Focused", "Creative"], "avoid_effects": ["Anxious", "Dizzy"]}},
+    {"id": "choice_en", "language": "en", "query": "Something either happy or sleepy is fine.", "criteria": {"any_feelings": ["Happy", "Sleepy"]}},
+    {"id": "choice_es", "language": "es", "query": "Algo con sabor a limón o a fresa.", "criteria": {"any_flavors": ["lemon", "strawberry"]}},
+    {"id": "one_flavor_es", "language": "es", "query": "Una índica con sabor a uva, sin sabor terroso.", "criteria": {"category": "Indica", "flavors": ["grape"], "avoid_flavors": ["earthy"]}},
+    {"id": "forbid_es", "language": "es", "query": "Busco algo para concentrarme sin ansiedad ni paranoia.", "criteria": {"feelings": ["Focused"], "avoid_effects": ["Anxious", "Paranoid"]}},
+    {"id": "one_effect_en", "language": "en", "query": "Something uplifting, no dry mouth.", "criteria": {"feelings": ["Uplifted"], "avoid_effects": ["Dry mouth"]}},
+    {"id": "three_en", "language": "en", "query": "Show me strains with happy, relaxed and euphoric effects.", "criteria": {"feelings": ["Happy", "Relaxed", "Euphoric"]}}
+  ]
+}

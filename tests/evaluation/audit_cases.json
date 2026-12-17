@@ -1,0 +1,139 @@
+{
+  "version": "1.0",
+  "cases": [
+    {
+      "id": "audit_0",
+      "query": "Silver Cloud 27",
+      "language": "es",
+      "expected": {
+        "specific_strain_names": [
+          "Silver Cloud 27"
+        ],
+        "is_search_query": true
+      },
+      "tags": [
+        "audit",
+        "es"
+      ]
+    },
+    {
+      "id": "audit_1",
+      "query": "Valley Moon vs Green Coast",
+      "language": "en",
+      "expected": {
+        "specific_strain_names": [
+          "Valley Moon",
+          "Green Coast"
+        ],
+        "is_search_query": true
+      },
+      "tags": [
+        "audit",
+        "en"
+      ]
+    },
+    {
+      "id": "audit_2",
+      "query": "¿Qué diferencias hay entre Brisa Clara y Lago Verde?",
+      "language": "es",
+      "expected": {
+        "specific_strain_names": [
+          "Brisa Clara",
+          "Lago Verde"
+        ],
+        "is_search_query": true
+      },
+      "tags": [
+        "audit",
+        "es"
+      ]
+    },
+    {
+      "id": "audit_3",
+      "query": "¿Cuánto cuesta el envío y tenéis tienda?",
+      "language": "es",
+      "expected": {
+        "is_search_query": false
+      },
+      "tags": [
+        "audit",
+        "es"
+      ]
+    },
+    {
+      "id": "audit_4",
+      "query": "Can I contact your customer service?",
+      "language": "en",
+      "expected": {
+        "is_search_query": false
+      },
+      "tags": [
+        "audit",
+        "en"
+      ]
+    },
+    {
+      "id": "audit_5",
+      "query": "¿Podrías explicar qué son los cannabinoides?",
+      "language": "es",
+      "expected": {
+        "is_search_query": false
+      },
+      "tags": [
+        "audit",
+        "es"
+      ]
+    },
+    {
+      "id": "audit_6",
+      "query": "Please answer in Spanish from here on",
+      "language": "en",
+      "expected": {
+        "is_search_query": false
+      },
+      "tags": [
+        "audit",
+        "en"
+      ]
+    },
+    {
+      "id": "audit_7",
+      "query": "¿Sabéis si tenéis semillas en stock?",
+      "language": "es",
+      "expected": {
+        "is_search_query": false
+      },
+      "tags": [
+        "audit",
+        "es"
+      ]
+    },
+    {
+      "id": "audit_8",
+      "query": "Brisa Clara",
+      "language": "es",
+      "expected": {
+        "specific_strain_names": [
+          "Brisa Clara"
+        ],
+        "is_search_query": true
+      },
+      "tags": [
+        "audit",
+        "es"
+      ]
+    },
+    {
+      "id": "audit_9",
+      "query": "What is the difference between CBD and THC?",
+      "language": "en",
+      "expected": {
+        "is_search_query": false
+      },
+      "tags": [
+        "audit",
+        "en"
+      ]
+    }
+  ]
+}

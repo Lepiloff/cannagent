@@ -171,6 +171,17 @@ async def test_run_benchmark_records_error_for_missing_expected():
 
 
 @pytest.mark.asyncio
+async def test_error_counts_as_zero_in_all_case_agreement():
+    cases = [{"id": "ok", "query": "q1", "expected_top3_names": ["A"]},
+             {"id": "bad", "query": "q2", "expected_top3_names": []}]
+    report = await run_benchmark(cases, MockHarness(cases), runs=1)
+    assert report.aggregate["n_scored"] == 1
+    assert report.aggregate["precision_at_3_mean"] == 1
+    assert report.aggregate["precision_at_3_all_cases"] == .5
+    assert report.aggregate["mrr_at_5_all_cases"] == .5
+
+
+@pytest.mark.asyncio
 async def test_per_language_breakdown_in_aggregate():
     cases = [
         {"id": "en1", "query": "q1", "language": "en", "expected_top3_names": ["A"]},

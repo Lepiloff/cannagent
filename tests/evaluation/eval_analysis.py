@@ -34,6 +34,11 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
+if __package__:
+    from .run_relevance import percentile
+else:
+    from run_relevance import percentile
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -79,6 +84,10 @@ class CaseResult:
     latency_ms: float = 0.0
     error: Optional[str] = None
     groq_known_failure: bool = False
+    source: str = "provider"
+    mode: str = "direct"
+    run: int = 1
+    group: str = "reference"
     input_tokens: int = 0
     output_tokens: int = 0
 
@@ -90,6 +99,9 @@ class EvalReport:
     failed: int = 0
     errors: int = 0
     groq_known_failures: int = 0
+    sources: Dict[str, int] = field(default_factory=dict)
+    valid_latency: Dict[str, Any] = field(default_factory=dict)
+    breakdown: Dict[str, Dict[str, int]] = field(default_factory=dict)
     field_accuracy: Dict[str, Dict[str, int]] = field(default_factory=dict)
     latency_p50: float = 0.0
     latency_p95: float = 0.0
@@ -105,16 +117,84 @@ class EvalReport:
 # API interaction
 # ---------------------------------------------------------------------------
 
-def send_query(message: str, language: str, session_id: Optional[str] = None) -> Dict:
+def _read_stream(resp) -> Dict:
+    """Reconstruct what the client saw. Reject partial streams even with HTTP 200."""
+    metadata = None
+    chunks = []
+    for line in resp.iter_lines():
+        if isinstance(line, bytes):
+            line = line.decode("utf-8")
+        if not line.startswith("data:"):
+            continue
+        event = json.loads(line[5:])
+        kind = event.get("type")
+        if kind == "error":
+            return {"error": "stream_error"}
+        if kind == "metadata" and metadata is None:
+            metadata = event["data"]
+        elif kind == "response_chunk" and metadata is not None:
+            chunks.append(event["text"])
+        elif kind == "done" and metadata is not None:
+            if event.get("error"):
+                return {"error": "generation_error"}
+            if event.get("warnings"):
+                metadata["warnings"] = event["warnings"]
+            metadata["response"] = "".join(chunks) or metadata.get("response", "")
+            return metadata
+        else:
+            return {"error": "invalid_stream_order"}
+    return {"error": "incomplete_stream"}
+
+
+def send_query(message: str, language: str, session_id: Optional[str] = None,
+               *, stream: bool = False) -> Dict:
     payload = {"message": message, "language": language}
     if session_id:
         payload["session_id"] = session_id
+    url = API_ENDPOINT + ("stream" if stream else "")
     try:
-        resp = requests.post(API_ENDPOINT, json=payload, timeout=REQUEST_TIMEOUT)
-        resp.raise_for_status()
-        return resp.json()
-    except requests.exceptions.RequestException as e:
-        return {"error": str(e)}
+        with requests.post(url, json=payload, timeout=REQUEST_TIMEOUT, stream=stream) as resp:
+            resp.raise_for_status()
+            result = _read_stream(resp) if stream else resp.json()
+            if not isinstance(result, dict):
+                return {"error": "invalid_response"}
+            return result
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return {"error": type(exc).__name__}
+
+
+def _response_error(response: Dict) -> Optional[str]:
+    if response.get("error"):
+        return response["error"]
+    if response.get("is_fallback"):
+        return "analysis_fallback"
+    if (response.get("filters_applied") or {}).get("outcome") == "search_unavailable":
+        return "search_unavailable"
+    if response.get("warnings"):
+        for code in ("generation_unavailable", "generation_disabled", "search_unavailable", "output_rejected"):
+            if code in response["warnings"]:
+                return code
+        return "degraded_response"
+    if not (response.get("response") or "").strip():
+        return "empty_response"
+    return None
+
+
+def replay_case(case: Dict, stream: bool) -> Dict:
+    history = (case.get("session_context") or {}).get("conversation_history", [])
+    language = case.get("language", "en")
+    session_id = None
+    for turn in history:
+        previous = send_query(turn["query"], language, session_id, stream=stream)
+        if _response_error(previous) or not previous.get("session_id"):
+            return {"error": "history_failed"}
+        if session_id and previous["session_id"] != session_id:
+            return {"error": "session_changed"}
+        session_id = previous["session_id"]
+    result = send_query(case["query"], language, session_id, stream=stream)
+    if not result.get("error") and session_id and result.get("session_id") != session_id:
+        return {"error": "session_changed"}
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -177,7 +257,7 @@ def check_filters(expected_filters: Dict, actual_filters: Dict) -> bool:
     return True
 
 
-def evaluate_case(case: Dict) -> CaseResult:
+def evaluate_case(case: Dict, mode: str = "blocking") -> CaseResult:
     """Evaluate a single test case against the API."""
     case_id = case["id"]
     query = case["query"]
@@ -185,32 +265,42 @@ def evaluate_case(case: Dict) -> CaseResult:
     expected = case.get("expected", {})
     tags = case.get("tags", [])
 
-    start = time.time()
-    response = send_query(query, language)
-    latency_ms = (time.time() - start) * 1000
+    start = time.perf_counter()
+    response = replay_case(case, mode == "stream")
+    error = _response_error(response)
+    parity = []
+    if mode == "both":
+        other = replay_case(case, True)
+        error = error or _response_error(other)
+        if not error:
+            def signature(item):
+                f = item.get("filters_applied") or {}
+                return [item.get("language"), f.get("is_search_query"), bool(f.get("is_follow_up")),
+                        bool(f.get("is_off_topic")), [s.get("id", s.get("name")) for s in
+                                                    item.get("recommended_strains", [])]]
+            left, right = signature(response), signature(other)
+            parity.append(FieldResult("stream_parity", left, right, left == right))
 
-    if "error" in response:
+    latency_ms = (time.perf_counter() - start) * 1000
+    if error:
         return CaseResult(
             case_id=case_id, query=query, language=language, tags=tags,
-            passed=False, latency_ms=latency_ms,
-            error=response["error"]
+            passed=False, latency_ms=latency_ms, mode=mode,
+            source="fallback" if error == "analysis_fallback" else "error",
+            error=error,
         )
 
     filters = response.get("filters_applied", {})
     strains = response.get("recommended_strains", [])
     resp_language = response.get("language", "")
 
-    field_results = []
+    field_results = parity
 
     # --- Check expected analysis fields ---
 
     # is_search_query
     if "is_search_query" in expected:
         actual = filters.get("is_search_query")
-        # For non-search queries, filters_applied may not have is_search_query
-        # In that case, check if strains count matches expectation
-        if actual is None:
-            actual = len(strains) > 0
         fr = FieldResult("is_search_query", expected["is_search_query"], actual,
                          check_field(expected["is_search_query"], actual))
         field_results.append(fr)
@@ -224,7 +314,7 @@ def evaluate_case(case: Dict) -> CaseResult:
 
     # is_off_topic
     if "is_off_topic" in expected:
-        actual = filters.get("is_off_topic", False)
+        actual = filters.get("is_off_topic")
         fr = FieldResult("is_off_topic", expected["is_off_topic"], actual,
                          check_field(expected["is_off_topic"], actual))
         field_results.append(fr)
@@ -272,13 +362,27 @@ def evaluate_case(case: Dict) -> CaseResult:
     )
     if expected_strain_names:
         actual_names = [s.get("name", "") for s in strains]
-        found = all(
-            any(a.lower() == en.lower() for a in actual_names)
-            for en in expected_strain_names
-        )
+        found = ([a.lower() for a in actual_names] ==
+                 [n.lower() for n in expected_strain_names])
         fr = FieldResult("specific_strain_names", expected_strain_names,
                          actual_names or None, found)
         field_results.append(fr)
+
+    # Validate actual cards, including locale-specific names, independently
+    # of whether the filter was announced in metadata.
+    exclusion_columns = {"excluded_feelings": "feelings", "excluded_flavors": "flavors",
+                         "exclude_negatives": "negatives"}
+    synonyms = {"sleepy": {"sleepy", "soñoliento"}, "earthy": {"earthy", "terroso"},
+                "hungry": {"hungry", "hambriento"}, "paranoia": {"paranoia", "paranoid", "paranoico"},
+                "anxiety": {"anxiety", "ansiedad", "anxious", "ansioso"}}
+    for key, column in exclusion_columns.items():
+        if not expected.get(key):
+            continue
+        terms = {term for word in expected[key] for term in synonyms.get(word.lower(), {word.lower()})}
+        violations = [s.get("id") for s in strains if any(
+            str(tag.get("name", "")).lower() in terms for tag in (s.get(column) or [])
+        )]
+        field_results.append(FieldResult(key, [], violations, not violations))
 
     # --- Check strain count ---
     expected_strains = case.get("expected_strains")
@@ -306,7 +410,7 @@ def evaluate_case(case: Dict) -> CaseResult:
         strain_check_passed=strain_check,
         trait_check_passed=trait_check,
         filter_check_passed=filter_check,
-        latency_ms=latency_ms
+        latency_ms=latency_ms, mode=mode, source=filters.get("analysis_source", "api"),
     )
 
 
@@ -321,37 +425,39 @@ def build_report(results: List[CaseResult], provider: str = "", model: str = "")
     report.provider_name = provider
     report.model_name = model
 
-    latencies = []
-
     for cr in results:
+        report.sources[cr.source] = report.sources.get(cr.source, 0) + 1
         if cr.error:
             report.errors += 1
-        elif cr.groq_known_failure and not cr.passed:
-            report.groq_known_failures += 1
         elif cr.passed:
             report.passed += 1
         else:
             report.failed += 1
-        latencies.append(cr.latency_ms)
+            if cr.groq_known_failure and provider == "groq":
+                report.groq_known_failures += 1
+        group = f"{cr.run}/{cr.group}/{cr.language}"
+        counts = report.breakdown.setdefault(group, {"attempts": 0, "passed": 0, "errors": 0})
+        counts["attempts"] += 1
+        counts["passed"] += int(cr.passed and not cr.error)
+        counts["errors"] += int(bool(cr.error))
         report.total_input_tokens += cr.input_tokens
         report.total_output_tokens += cr.output_tokens
+        for fr in cr.field_results:
+            score = report.field_accuracy.setdefault(fr.field, {"correct": 0, "total": 0})
+            score["total"] += 1
+            score["correct"] += int(fr.passed)
 
-        # Field-level accuracy tracking (skip groq known failures from stats)
-        if not (cr.groq_known_failure and not cr.passed):
-            for fr in cr.field_results:
-                if fr.field not in report.field_accuracy:
-                    report.field_accuracy[fr.field] = {"correct": 0, "total": 0}
-                report.field_accuracy[fr.field]["total"] += 1
-                if fr.passed:
-                    report.field_accuracy[fr.field]["correct"] += 1
-
+    latencies = [r.latency_ms for r in results]
     if latencies:
-        latencies.sort()
         report.latency_avg = sum(latencies) / len(latencies)
-        report.latency_p50 = latencies[len(latencies) // 2]
-        idx_95 = min(int(len(latencies) * 0.95), len(latencies) - 1)
-        report.latency_p95 = latencies[idx_95]
-
+        report.latency_p50 = percentile(latencies, 50)
+        report.latency_p95 = percentile(latencies, 95)
+    valid = [r.latency_ms for r in results if not r.error and r.source == "provider" and r.mode == "direct"]
+    report.valid_latency = {
+        "count": len(valid),
+        "p50_ms": round(percentile(valid, 50), 1) if valid else None,
+        "p95_ms": round(percentile(valid, 95), 1) if valid else None,
+    }
     return report
 
 
@@ -371,7 +477,7 @@ def print_report(report: EvalReport):
             status = f"{RED}ERR{RESET}"
         elif cr.passed:
             status = f"{GREEN}OK {RESET}"
-        elif cr.groq_known_failure:
+        elif cr.groq_known_failure and report.provider_name == "groq":
             status = f"{YELLOW}KNW{RESET}"  # Known limitation
         else:
             status = f"{RED}FAIL{RESET}"
@@ -381,7 +487,7 @@ def print_report(report: EvalReport):
         print(f"  {status} {latency_str}  {cr.case_id:<38} {tok_str}")
 
         if not cr.passed and not cr.error:
-            if cr.groq_known_failure:
+            if cr.groq_known_failure and report.provider_name == "groq":
                 print(f"         {YELLOW}[known Groq limitation — runtime override handles it]{RESET}")
             for fr in cr.field_results:
                 if not fr.passed:
@@ -397,11 +503,16 @@ def print_report(report: EvalReport):
 
     # Summary
     print(f"\n{CYAN}{'─' * 80}{RESET}")
-    effective_total = report.total - report.groq_known_failures
+    effective_total = report.total
     pass_rate = (report.passed / effective_total * 100) if effective_total else 0
     print(f"\n  {BOLD}Results:{RESET}  {report.passed}/{effective_total} passed ({pass_rate:.1f}%)"
           f"  |  {report.failed} failed  |  {report.errors} errors"
           + (f"  |  {YELLOW}{report.groq_known_failures} known{RESET}" if report.groq_known_failures else ""))
+
+    print(f"  Sources: {report.sources}")
+    print(f"  Valid direct analyses only: {report.valid_latency}")
+    for group, counts in sorted(report.breakdown.items()):
+        print(f"  {group}: {counts}")
 
     # Field accuracy
     if report.field_accuracy:
@@ -412,7 +523,7 @@ def print_report(report: EvalReport):
             print(f"    {fname:<25} {color}{stats['correct']}/{stats['total']} ({acc:.0f}%){RESET}")
 
     # Latency
-    print(f"\n  {BOLD}Latency:{RESET}")
+    print(f"\n  {BOLD}All attempts (including replay):{RESET}")
     print(f"    avg={report.latency_avg:.0f}ms  p50={report.latency_p50:.0f}ms  p95={report.latency_p95:.0f}ms")
 
     # Token usage
@@ -425,6 +536,13 @@ def print_report(report: EvalReport):
 
 def save_report(report: EvalReport, output_path: str):
     data = {
+        "provider": report.provider_name,
+        "model": report.model_name,
+        "sources": report.sources,
+        "breakdown": report.breakdown,
+        "valid_direct_latency": report.valid_latency,
+        "valid_direct_analyses": report.valid_latency["count"],
+        "known_failures_included": report.groq_known_failures,
         "total": report.total,
         "passed": report.passed,
         "failed": report.failed,
@@ -444,7 +562,8 @@ def save_report(report: EvalReport, output_path: str):
         },
         "cases": [
             {
-                "id": cr.case_id,
+                "id": cr.case_id, "run": cr.run, "group": cr.group,
+                "mode": cr.mode, "source": cr.source, "language": cr.language,
                 "passed": cr.passed,
                 "latency_ms": round(cr.latency_ms, 1),
                 "error": cr.error,
@@ -490,19 +609,26 @@ async def evaluate_case_direct(case: Dict, analyzer, system_prompt: str = "") ->
     session_context = case.get("session_context")
     groq_known = case.get("groq_known_failure", False)
 
-    start = time.time()
+    start = time.perf_counter()
     try:
         analysis = await analyzer.aanalyze_query(
             user_query=query,
             session_context=session_context,
             explicit_language=language,
         )
-        latency_ms = (time.time() - start) * 1000
+        latency_ms = (time.perf_counter() - start) * 1000
+        if analysis.failure_reason or analysis.cache_hit:
+            return CaseResult(
+                case_id=case_id, query=query, language=language, tags=tags,
+                passed=False, latency_ms=latency_ms, groq_known_failure=groq_known,
+                source="fallback" if analysis.failure_reason else "cache",
+                error=analysis.failure_reason or "unexpected_cache_hit",
+            )
     except Exception as e:
         return CaseResult(
             case_id=case_id, query=query, language=language, tags=tags,
-            passed=False, latency_ms=(time.time() - start) * 1000,
-            error=str(e), groq_known_failure=groq_known
+            passed=False, latency_ms=(time.perf_counter() - start) * 1000,
+            error=type(e).__name__, source="error", groq_known_failure=groq_known
         )
 
     # Token estimation
@@ -511,7 +637,7 @@ async def evaluate_case_direct(case: Dict, analyzer, system_prompt: str = "") ->
     output_toks = _count_tokens(analysis.model_dump_json()) if input_toks else 0
 
     direct_fields = [
-        "is_search_query", "is_follow_up", "detected_language",
+        "is_search_query", "is_follow_up", "is_off_topic", "detected_language",
         "detected_category", "thc_level", "cbd_level",
     ]
     field_results = []
@@ -542,7 +668,7 @@ async def evaluate_case_direct(case: Dict, analyzer, system_prompt: str = "") ->
         actual_names = analysis.specific_strain_names
         found = (
             actual_names is not None
-            and set(n.lower() for n in expected_strain_names) == set(n.lower() for n in actual_names)
+            and [n.lower() for n in expected_strain_names] == [n.lower() for n in actual_names]
         )
         fr = FieldResult("specific_strain_names", expected_strain_names, actual_names, found)
         field_results.append(fr)
@@ -556,7 +682,23 @@ async def evaluate_case_direct(case: Dict, analyzer, system_prompt: str = "") ->
     )
 
 
-async def run_direct(cases: List[Dict], runs: int) -> tuple:
+def _load_catalog_context():
+    """Freeze both locales from the configured database. Never write to shared Redis."""
+    from app.core.context_builder import ContextBuilder
+    from app.core.taxonomy_cache import TaxonomyCache
+    from app.db.database import SessionLocal
+    from app.db.taxonomy_repository import TaxonomyRepository
+
+    with SessionLocal() as db:
+        cache = TaxonomyCache(TaxonomyRepository(db))
+        for lang in ("es", "en"):
+            taxonomy = cache.get_taxonomy(lang)
+            if not all(taxonomy[key] for key in ("feelings", "flavors", "negatives", "helps_with")):
+                raise RuntimeError(f"Incomplete catalog taxonomy for {lang}")
+    return ContextBuilder(cache)
+
+
+async def run_direct(cases: List[Dict], runs: int, *, catalog=False) -> tuple:
     """Run all cases directly against the analyzer (no API).
     Returns (results, provider_name, model_name).
     """
@@ -578,15 +720,16 @@ async def run_direct(cases: List[Dict], runs: int) -> tuple:
     registry = get_llm_registry()
     analyzer = StreamlinedQueryAnalyzer(
         registry.get_default_llm(),
+        context_builder=await asyncio.to_thread(_load_catalog_context) if catalog else None,
         analysis_provider=registry.get_analysis_provider(),
         response_provider=registry.get_response_provider(),
         prompt_strategy=registry.get_prompt_strategy(),
     )
 
-    provider_env = (os.getenv("ANALYSIS_LLM_PROVIDER") or "").strip().lower()
-    provider_name = provider_env if provider_env in {"groq", "openai"} else "openai"
-    model = os.getenv("GROQ_ANALYSIS_MODEL" if provider_name == "groq" else "OPENAI_AGENT_MODEL",
-                      "llama-3.3-70b-versatile" if provider_name == "groq" else "gpt-4o-mini")
+    provider_name, model = registry.analysis_target()
+    requested = (os.getenv("ANALYSIS_LLM_PROVIDER") or "openai").strip().lower()
+    if provider_name != requested or provider_name == "mock":
+        raise RuntimeError(f"Expected {requested} analysis, got {provider_name}")
     print(f"{GREEN}Direct mode — provider: {provider_name}, model: {model}, "
           f"strategy: {type(analyzer._prompt_strategy).__name__}{RESET}")
 
@@ -606,6 +749,8 @@ async def run_direct(cases: List[Dict], runs: int) -> tuple:
             print(f"{DIM}--- Run {run_idx + 1}/{runs} ---{RESET}")
         for case in cases:
             result = await evaluate_case_direct(case, analyzer, system_prompt)
+            result.run = run_idx + 1
+            result.group = case.get("group", "reference")
             all_results.append(result)
     return all_results, provider_name, model
 
@@ -614,14 +759,15 @@ async def run_direct(cases: List[Dict], runs: int) -> tuple:
 # Cost comparison
 # ---------------------------------------------------------------------------
 
-# Pricing per 1M tokens (USD, as of 2025-Q2)
+# Pricing per 1M tokens (USD, estimates only)
 MODEL_PRICING = {
-    "gpt-4o-mini":    {"input": 0.15,  "output": 0.60,  "note": "current production"},
+    "gpt-4o-mini":    {"input": 0.15,  "output": 0.60,  "note": "historical"},
+    "gpt-6-luna":     {"input": 0.10,  "output": 0.50,  "note": "standard"},
     "gpt-4.1-mini":   {"input": 0.40,  "output": 1.60,  "note": "newer, ~2.7x cost"},
     "gpt-4.1-nano":   {"input": 0.10,  "output": 0.40,  "note": "cheapest OpenAI"},
     "gpt-4o":         {"input": 2.50,  "output": 10.00, "note": "full model"},
     "gpt-4.1":        {"input": 2.00,  "output": 8.00,  "note": "newer full model"},
-    "llama-3.3-70b-versatile": {"input": 0.59, "output": 0.79, "note": "Groq, fastest"},
+    "openai/gpt-oss-120b": {"input": 0.33, "output": 0.71, "note": "Groq"},
 }
 REQUESTS_PER_MONTH = 10_000  # assumed monthly volume for scaling
 
@@ -666,6 +812,9 @@ def print_cost_comparison(report: EvalReport):
 
 def main():
     parser = argparse.ArgumentParser(description="Evaluation pipeline for QueryAnalysis")
+    parser.add_argument("--catalog", action="store_true", help="Direct mode with the configured DB taxonomy")
+    parser.add_argument("--include-audit", action="store_true", help="Add 10 synthetic direct cases")
+    parser.add_argument("--mode", choices=("blocking", "stream", "both"), default="blocking")
     parser.add_argument("--tags", help="Comma-separated tags to filter test cases")
     parser.add_argument("--ids", help="Comma-separated case IDs to run")
     parser.add_argument("--runs", type=int, default=1, help="Number of runs per case (for latency stats)")
@@ -681,6 +830,17 @@ def main():
     with open(TEST_CASES_PATH) as f:
         data = json.load(f)
     cases = data["cases"]
+    if args.runs < 1:
+        parser.error("--runs must be positive")
+    if args.catalog and not args.direct:
+        parser.error("--catalog requires --direct")
+    if args.include_audit:
+        if not args.direct:
+            parser.error("--include-audit requires --direct (fictional names)")
+        with open(TEST_CASES_PATH.with_name("audit_cases.json")) as f:
+            cases.extend(dict(c, group="audit") for c in json.load(f)["cases"])
+    if args.direct and args.mode != "blocking":
+        parser.error("--mode requires API evaluation")
 
     # Filter
     if args.ids:
@@ -692,12 +852,12 @@ def main():
 
     if not cases:
         print(f"{YELLOW}No test cases matched filters{RESET}")
-        sys.exit(0)
+        sys.exit(2)
 
     print(f"\nRunning {len(cases)} test cases ({args.runs} run(s) each)...\n")
 
     if args.direct:
-        all_results, provider_name, model_name = asyncio.run(run_direct(cases, args.runs))
+        all_results, provider_name, model_name = asyncio.run(run_direct(cases, args.runs, catalog=args.catalog))
     else:
         provider_name, model_name = "api", ""
         api_base = args.api_url
@@ -716,12 +876,14 @@ def main():
             if args.runs > 1:
                 print(f"{DIM}--- Run {run_idx + 1}/{args.runs} ---{RESET}")
             for case in cases:
-                all_results.append(evaluate_case(case))
+                result = evaluate_case(case, args.mode)
+                result.run = run_idx + 1
+                all_results.append(result)
 
     report = build_report(all_results, provider=provider_name, model=model_name)
     print_report(report)
 
-    if args.direct and (args.costs or report.total_input_tokens > 0):
+    if args.direct and args.costs:
         print_cost_comparison(report)
 
     if args.output:

@@ -2,6 +2,7 @@ from pydantic import BaseModel, Field, field_validator
 from typing import List, Literal, Optional, Dict, Any
 from datetime import datetime
 from decimal import Decimal
+from uuid import UUID
 
 
 class StrainBase(BaseModel):
@@ -151,6 +152,7 @@ class CompactStrain(BaseModel):
 
 
 class ChatRequest(BaseModel):
+    request_id: Optional[UUID] = Field(None, description="Reuse for a retry of the same turn in this session")
     message: str = Field(..., description="User message", max_length=500)
     history: Optional[List[str]] = Field(default=None, description="Message history")
     session_id: Optional[str] = Field(default=None, description="Session identifier for context continuity")

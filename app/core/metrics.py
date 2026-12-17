@@ -47,6 +47,22 @@ DATABASE_CONNECTIONS = Gauge(
     'Number of active database connections'
 )
 
+PIPELINE_DURATION = Histogram(
+    "budtender_stage_seconds", "Wall time by processing stage", ["stage"],
+    buckets=(.005, .01, .025, .05, .1, .25, .5, 1, 2, 4, 6, 8, 10, 15, 20, 30),
+)
+CHAT_ATTEMPTS = Counter(
+    "budtender_attempts_total", "Terminal state per delivery attempt", ["mode", "status"],
+)
+RESPONSE_RETRIES = Counter(
+    "budtender_response_retries_total", "Generation retries after an early 503", ["mode"],
+)
+
+ANALYSIS_RESULTS = Counter(
+    "budtender_analysis_total", "Analysis outcome by source and bounded reason",
+    ["source", "reason"],
+)
+
 # Security metrics
 PI_DETECTIONS = Counter(
     'security_prompt_injection_total',
@@ -155,4 +171,4 @@ async def get_metrics() -> Response:
         )
     except Exception as e:
         logger.error("Failed to generate metrics", error=str(e))
-        return Response(content="Error generating metrics", status_code=500) 
+        return Response(content="Error generating metrics", status_code=500)

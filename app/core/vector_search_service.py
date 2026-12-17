@@ -16,9 +16,12 @@ import asyncio
 import logging
 from typing import List, Optional, Dict, Any
 
-from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func
-from app.models.database import Strain as StrainModel
+from sqlalchemy.orm import Query, Session, joinedload, load_only, selectinload
+from app.core.metrics import PIPELINE_DURATION
+from sqlalchemy import func, or_, select
+from app.models.database import (
+    Feeling, Flavor, Strain as StrainModel, strain_feelings_table, strain_flavors_table,
+)
 from app.core.llm_interface import EmbeddingProvider
 
 logger = logging.getLogger(__name__)
@@ -71,7 +74,7 @@ class VectorSearchService:
             logger.warning("No candidate strains provided for vector search")
             return []
 
-        logger.info(f"Vector search: query='{query[:50]}...', candidates={len(candidates)}, language={language}")
+        logger.info(f"Vector search: candidates={len(candidates)}, language={language}")
 
         try:
             # Step 1: Generate query embedding once
@@ -81,8 +84,8 @@ class VectorSearchService:
             return self._search_with_embedding(query_embedding, candidates, language, limit)
 
         except Exception as e:
-            logger.error(f"Vector search failed: {e}", exc_info=True)
-            return self._fallback_search(candidates, limit)
+            logger.error(f"Vector search failed ({type(e).__name__})")
+            raise
 
     async def asearch(
         self,
@@ -99,7 +102,7 @@ class VectorSearchService:
             logger.warning("No candidate strains provided for vector search")
             return []
 
-        logger.info(f"Async vector search: query='{query[:50]}...', candidates={len(candidates)}, language={language}")
+        logger.info(f"Async vector search: candidates={len(candidates)}, language={language}")
 
         try:
             # Step 1: Async embedding via LangChain aembed_query
@@ -113,13 +116,13 @@ class VectorSearchService:
             )
 
         except Exception as e:
-            logger.error(f"Async vector search failed: {e}", exc_info=True)
-            return self._fallback_search(candidates, limit)
+            logger.error(f"Async vector search failed ({type(e).__name__})")
+            raise
 
     def _search_with_embedding(
         self,
         query_embedding: List[float],
-        candidates: List[StrainModel],
+        candidates: List[StrainModel] | Query,
         language: str,
         limit: int
     ) -> List[StrainModel]:
@@ -128,11 +131,67 @@ class VectorSearchService:
 
         Shared by both sync search() and async asearch().
         """
+        if isinstance(candidates, Query):
+            return self.rank_cards(query_embedding, candidates, language, limit)
         ranked_strains = self._batch_calculate_distances(
             query_embedding, candidates, language, limit
         )
         logger.info(f"Vector search completed: found {len(ranked_strains)} strains")
         return ranked_strains
+
+    def load_cards(self, ids: list[int]) -> list[StrainModel]:
+        """Hydrate just the selected rows, including everything used after the DB phase."""
+        if not ids:
+            return []
+        s = StrainModel
+        with PIPELINE_DURATION.labels("cards").time():
+            rows = self.db.query(s).options(
+                load_only(s.id, s.name, s.category, s.slug, s.thc, s.cbd, s.cbg,
+                          s.dominant_terpene_id),
+                *(selectinload(attr) for attr in (
+                    s.feelings, s.helps_with, s.negatives, s.flavors,
+                    s.dominant_terpene, s.other_terpenes,
+                )),
+            ).filter(s.active.is_(True), s.id.in_(ids)).all()
+        lookup = {row.id: row for row in rows}
+        return [lookup[i] for i in ids if i in lookup]
+
+    @staticmethod
+    def prefer_tag_coverage(candidates: Query, filters: dict) -> Query:
+        """Prefer more distinct requested tags, then use the existing vector order.
+
+        Aggregate each many-to-many relation separately to avoid multiplying rows.
+        Exact labels keep e.g. 'pineapple' from earning a point for 'pine'.
+        """
+        scores = []
+        for key, tag, links, tag_id in (
+            ("effects", Feeling, strain_feelings_table, strain_feelings_table.c.feeling_id),
+            ("flavors", Flavor, strain_flavors_table, strain_flavors_table.c.flavor_id),
+        ):
+            terms = sorted({t.strip().lower() for t in filters.get(key, []) if t.strip()})
+            if len(terms) < 2:
+                continue
+            counts = (
+                select(links.c.strain_id, func.count(tag_id.distinct()).label("matches"))
+                .select_from(links.join(tag, tag_id == tag.id))
+                .where(or_(*(func.lower(column).in_(terms) for column in (tag.name, tag.name_en, tag.name_es))))
+                .group_by(links.c.strain_id)
+                .subquery()
+            )
+            candidates = candidates.outerjoin(counts, counts.c.strain_id == StrainModel.id)
+            scores.append(func.coalesce(counts.c.matches, 0))
+        return candidates.order_by(sum(scores).desc()) if scores else candidates
+
+    def rank_cards(self, vector, candidates: Query, language: str, limit: int):
+        """Keep filters in SQL and return ID-ordered ties, with missing vectors omitted."""
+        s = StrainModel
+        field = s.embedding_en if language == "en" else s.embedding_es
+        if vector is None or not len(vector):
+            raise ValueError("Missing query vector")
+        with PIPELINE_DURATION.labels("ranking").time():
+            rows = (candidates.filter(s.active.is_(True), field.isnot(None))
+                    .order_by(field.cosine_distance(vector), s.id).limit(limit).all())
+        return self.load_cards([row.id for row in rows])
 
     def _generate_query_embedding(self, query: str, language: str) -> List[float]:
         """
@@ -156,7 +215,7 @@ class VectorSearchService:
             return embedding
 
         except Exception as e:
-            logger.error(f"Failed to generate query embedding: {e}")
+            logger.error(f"Failed to generate query embedding ({type(e).__name__})")
             raise
 
     def _batch_calculate_distances(
@@ -207,7 +266,7 @@ class VectorSearchService:
             logger.debug(f"Batch query returned {len(distance_results)} results")
 
         except Exception as e:
-            logger.error(f"Batch distance calculation failed: {e}")
+            logger.error(f"Batch distance calculation failed ({type(e).__name__})")
             raise
 
         # Sort by distance (lower = more similar)
@@ -244,23 +303,6 @@ class VectorSearchService:
 
         logger.debug(f"Loaded full data for {len(ranked_strains)} strains with relationships")
         return ranked_strains
-
-    def _fallback_search(self, candidates: List[StrainModel], limit: int) -> List[StrainModel]:
-        """
-        Fallback when vector search fails
-
-        Simply returns first N candidates without similarity ranking.
-        This ensures the system still works even if vector search fails.
-
-        Args:
-            candidates: List of candidate strains
-            limit: Maximum results to return
-
-        Returns:
-            First N candidates
-        """
-        logger.warning("Using fallback search (no vector ranking)")
-        return candidates[:limit]
 
     def search_with_metadata(
         self,

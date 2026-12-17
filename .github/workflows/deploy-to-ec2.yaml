@@ -415,4 +415,9 @@ jobs:
               echo ""
               echo "Quick health check:"
               docker exec canagent-api python -c "import urllib.request; print(urllib.request.urlopen('http://localhost:8000/api/v1/ping/', timeout=5).read().decode())" 2>/dev/null && echo "✅ API health endpoint responding" || echo "⚠️  Health endpoint not responding yet"
+              # Optional billable synthetic check. A failed analysis must fail the job
+              # even when the process-only health endpoint returns HTTP 200.
+              if docker exec canagent-api sh -c 'test "$BUDTENDER_PROBE_ON_DEPLOY" = true'; then
+                docker exec canagent-api python -m scripts.check_analysis
+              fi
           EOF
