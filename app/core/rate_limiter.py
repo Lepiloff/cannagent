@@ -32,7 +32,6 @@ async def rate_limit_handler(request: Request, exc: RateLimitExceeded):
     """Custom rate limit exceeded handler."""
     logger.warning(
         "Rate limit exceeded",
-        client_ip=get_remote_address(request),
         path=request.url.path,
         method=request.method,
         rate_limit=str(exc.detail)

@@ -12,6 +12,8 @@ class ConversationSession(BaseModel):
     created_at: datetime = Field(default_factory=datetime.now, description="Session creation time")
     last_activity: datetime = Field(default_factory=datetime.now, description="Last activity timestamp")
     detected_language: Optional[str] = Field(default=None, description="Detected user language (es/en)")
+    awaiting_strain_name: bool = False
+    preferred_language: Optional[str] = None
     is_restored: bool = Field(default=False, description="Flag for restored session")
     
     # История с ограничением (максимум 20 групп рекомендаций)
@@ -99,7 +101,7 @@ class ConversationSession(BaseModel):
     def to_json(self) -> str:
         """Сериализация в JSON для Redis"""
         # Конвертируем Set в list для JSON
-        data = self.dict()
+        data = self.model_dump()
 
         # Обработка user_preferences (Set -> List)
         if data.get('user_preferences'):

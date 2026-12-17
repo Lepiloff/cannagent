@@ -111,17 +111,16 @@ class FollowUpExecutor:
         order = intent.order or "desc"  # Default to highest
 
         # Get field value extractor
-        def get_value(strain: Strain) -> float:
-            if field == "thc":
-                return float(strain.thc or 0)
-            elif field == "cbd":
-                return float(strain.cbd or 0)
-            elif field == "cbg":
-                return float(strain.cbg or 0)
-            else:
-                return 0
+        if field not in ("thc", "cbd", "cbg"):
+            return self._describe(strains, language)
+        strains = [s for s in strains if getattr(s, field) is not None]
+        if not strains:
+            return [], (f"No hay datos de {field.upper()}." if language == "es"
+                        else f"No {field.upper()} data available.")
 
-        # Sort strains
+        def get_value(card):
+            return float(getattr(card, field))
+
         sorted_strains = sorted(
             strains,
             key=get_value,
@@ -177,15 +176,15 @@ class FollowUpExecutor:
         field = intent.field or "thc"
         order = intent.order or "desc"
 
-        def get_value(strain: Strain) -> float:
-            if field == "thc":
-                return float(strain.thc or 0)
-            elif field == "cbd":
-                return float(strain.cbd or 0)
-            elif field == "cbg":
-                return float(strain.cbg or 0)
-            else:
-                return 0
+        if field not in ("thc", "cbd", "cbg"):
+            return self._describe(strains, language)
+        strains = [s for s in strains if getattr(s, field) is not None]
+        if not strains:
+            return [], (f"No hay datos de {field.upper()}." if language == "es"
+                        else f"No {field.upper()} data available.")
+
+        def get_value(card):
+            return float(getattr(card, field))
 
         sorted_strains = sorted(
             strains,
@@ -240,12 +239,11 @@ class FollowUpExecutor:
             filtered = strains
 
         if not filtered:
-            # No matches in session
             if language == "es":
-                response = f"No hay cepas {filter_value} en la lista anterior. Las opciones disponibles son: {', '.join([s.name for s in strains])}."
+                response = f"No hay cepas {filter_value} en la lista anterior."
             else:
-                response = f"There are no {filter_value} strains in the previous list. Available options are: {', '.join([s.name for s in strains])}."
-            return strains, response
+                response = f"There are no {filter_value} strains in the previous list."
+            return [], response
 
         # Generate response
         names = ", ".join([s.name for s in filtered])
@@ -292,14 +290,13 @@ class FollowUpExecutor:
         # Generate response about selected strain(s)
         if len(selected) == 1:
             strain = selected[0]
-            if language == "es":
-                response = f"{strain.name} es una cepa {strain.category or 'desconocida'} con {strain.thc or 'N/A'}% de THC."
-                if strain.cbd and float(strain.cbd) > 0:
-                    response += f" También tiene {strain.cbd}% de CBD."
-            else:
-                response = f"{strain.name} is a {strain.category or 'unknown'} strain with {strain.thc or 'N/A'}% THC."
-                if strain.cbd and float(strain.cbd) > 0:
-                    response += f" It also has {strain.cbd}% CBD."
+            facts = [f"{getattr(strain, name)}% {name.upper()}"
+                     for name in ("thc", "cbd") if getattr(strain, name) is not None]
+            category = strain.category or ("desconocida" if language == "es" else "unknown")
+            response = f"{strain.name} ({category})"
+            if facts:
+                response += " · " + ", ".join(facts)
+            response += "."
         else:
             names = ", ".join([s.name for s in selected])
             if language == "es":
@@ -333,8 +330,8 @@ class FollowUpExecutor:
         # Build strain summaries
         summaries = []
         for s in strains[:5]:  # Limit to 5
-            thc_str = f"{s.thc}% THC" if s.thc else ""
-            cbd_str = f"{s.cbd}% CBD" if s.cbd and float(s.cbd) > 0 else ""
+            thc_str = f"{s.thc}% THC" if s.thc is not None else ""
+            cbd_str = f"{s.cbd}% CBD" if s.cbd is not None else ""
             cannabinoids = ", ".join(filter(None, [thc_str, cbd_str]))
             summaries.append(f"{s.name} ({s.category or '?'}, {cannabinoids})")
 

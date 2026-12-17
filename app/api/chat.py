@@ -1,12 +1,12 @@
+from contextlib import aclosing
 import json
 import logging
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from slowapi.util import get_remote_address
 
 from app.core.smart_rag_service import SmartRAGService
-from app.core.session_manager import SessionLockTimeout
+from app.core.session_manager import RequestConflict, SessionLockTimeout
 from app.models.schemas import ChatRequest, ChatResponse
 from app.core.rate_limiter import CHAT_RATE_LIMIT, limiter
 from app.core.input_sanitizer import sanitize_input, detect_prompt_injection
@@ -27,36 +27,9 @@ async def ask_question(
     Process user question using Context-Aware RAG
     """
     try:
-        # Log language/locale signals (helps debug why language defaults to 'es')
-        raw_body_language = None
-        raw_body_keys = None
-        try:
-            raw_body = await request.json()
-            if isinstance(raw_body, dict):
-                raw_body_language = raw_body.get("language")
-                raw_body_keys = sorted(raw_body.keys())
-        except Exception:
-            # Don't fail request if body can't be parsed (FastAPI already parsed `chat_request`)
-            pass
-
-        logger.info(
-            "Chat request locale: parsed.language=%r body.language=%r accept-language=%r body.keys=%s",
-            chat_request.language,
-            raw_body_language,
-            request.headers.get("accept-language"),
-            raw_body_keys,
-        )
-
         # Sanitize user input before pipeline
         clean_message = sanitize_input(chat_request.message)
-        client_ip = get_remote_address(request)
-
-        # Prompt injection detection — log only, let pipeline handle via prompt hardening
         if detect_prompt_injection(clean_message):
-            logger.warning(
-                "PI signal: endpoint=ask session=%s ip=%s msg=%s",
-                chat_request.session_id, client_ip, clean_message[:120],
-            )
             record_pi_detection("ask")
 
         # Granular async pipeline: LLM calls run as native async on event loop,
@@ -68,6 +41,7 @@ async def ask_question(
             language=chat_request.language,
             history=chat_request.history,
             source_platform=chat_request.source_platform,
+            request_id=chat_request.request_id,
         )
 
         # Output leakage is checked inside SmartRAGService._build_streamlined_response
@@ -75,17 +49,16 @@ async def ask_question(
 
         return response
 
+    except RequestConflict:
+        raise HTTPException(status_code=409, detail="Request ID already in use") from None
     except SessionLockTimeout:
         raise HTTPException(
             status_code=503,
             detail="Session is busy processing another request. Please retry shortly.",
         )
     except Exception as e:
-        import traceback
-        print(f"Error processing request: {e}")
-        print("Traceback:")
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Error processing request: {str(e)}")
+        logger.error("Chat failed (%s)", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Chat unavailable") from None
 
 
 @router.post("/ask/stream")
@@ -107,32 +80,30 @@ async def ask_question_stream(
     This reduces perceived latency from ~7s to ~4s for first meaningful content.
     """
     clean_message = sanitize_input(chat_request.message)
-    client_ip = get_remote_address(request)
-
-    # Prompt injection detection — log only, let pipeline handle via prompt hardening
     if detect_prompt_injection(clean_message):
-        logger.warning(
-            "PI signal: endpoint=stream session=%s ip=%s msg=%s",
-            chat_request.session_id, client_ip, clean_message[:120],
-        )
         record_pi_detection("stream")
 
     async def event_generator():
         try:
             rag_service = SmartRAGService(repository=None)
-            async for chunk in rag_service.aprocess_contextual_query_streaming(
+            events = rag_service.aprocess_contextual_query_streaming(
                 query=clean_message,
                 session_id=chat_request.session_id,
                 language=chat_request.language,
                 history=chat_request.history,
                 source_platform=chat_request.source_platform,
-            ):
-                yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                request_id=chat_request.request_id,
+            )
+            async with aclosing(events):
+                async for chunk in events:
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+        except RequestConflict:
+            yield f"data: {json.dumps({'type': 'error', 'message': 'Request ID already in use'})}\n\n"
         except SessionLockTimeout:
             yield f"data: {json.dumps({'type': 'error', 'message': 'Session busy'})}\n\n"
         except Exception as e:
-            logger.error(f"Streaming error: {e}", exc_info=True)
-            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+            logger.error("Streaming failed (%s)", type(e).__name__)
+            yield f"data: {json.dumps({'type': 'error', 'message': 'Chat unavailable'})}\n\n"
 
     return StreamingResponse(
         event_generator(),

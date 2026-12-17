@@ -19,6 +19,7 @@ from app.core.llm_interface import (
     LLMInterface,
     ResponseProvider,
     get_llm,
+    OpenAILLM,
 )
 from app.core.prompt_strategy import PromptStrategy, OpenAIPromptStrategy, GroqPromptStrategy
 
@@ -57,8 +58,10 @@ class LLMRegistry:
                 try:
                     from app.core.llm_interface import GroqLLM
                     self._analysis = GroqLLM(groq_api_key)
-                    self._prompt_strategy = GroqPromptStrategy()
-                    logger.info(f"Analysis provider: Groq ({os.getenv('GROQ_ANALYSIS_MODEL', 'llama-3.3-70b-versatile')})")
+                    self._prompt_strategy = (OpenAIPromptStrategy()
+                                             if self._analysis.analysis_model_name.startswith("openai/gpt-oss-")
+                                             else GroqPromptStrategy())
+                    logger.info(f"Analysis provider: Groq ({os.getenv('GROQ_ANALYSIS_MODEL', 'openai/gpt-oss-120b')})")
                 except ImportError as e:
                     logger.warning(f"Failed to load GroqLLM ({e}) — falling back to OpenAI")
 
@@ -73,11 +76,11 @@ class LLMRegistry:
 
         # --- Startup summary ---
         analysis_name = (
-            f"Groq/{os.getenv('GROQ_ANALYSIS_MODEL', 'llama-3.3-70b-versatile')}"
+            f"Groq/{os.getenv('GROQ_ANALYSIS_MODEL', 'openai/gpt-oss-120b')}"
             if self._analysis is not None
-            else f"OpenAI/{os.getenv('OPENAI_AGENT_MODEL', 'gpt-4o-mini')}"
+            else f"OpenAI/{OpenAILLM.model_for('analysis')}"
         )
-        response_name = f"OpenAI/{os.getenv('OPENAI_AGENT_MODEL', 'gpt-4o-mini')}"
+        response_name = f"OpenAI/{OpenAILLM.model_for('response')}"
         embedding_name = f"OpenAI/{os.getenv('EMBEDDING_MODEL', 'text-embedding-3-small')}"
         logger.info(
             f"LLM routing — analysis: {analysis_name} | "
@@ -94,6 +97,14 @@ class LLMRegistry:
         if self._analysis is not None:
             return self._analysis
         return self._ensure_default()
+
+    def analysis_target(self) -> tuple[str, str]:
+        provider = self.get_analysis_provider()
+        if isinstance(provider, OpenAILLM):
+            return "openai", provider.analysis_model_name
+        if provider is self._analysis:
+            return "groq", provider.analysis_model_name
+        return "mock", "mock"
 
     def get_response_provider(self) -> ResponseProvider:
         if self._response is not None:

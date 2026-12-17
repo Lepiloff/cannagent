@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-Relevance benchmark runner.
+Agreement with a historical list of strain names.
+
+The bundled names were captured from an earlier system. For tag constraints
+and explicit exclusions on the current catalog, run check_relevance.py.
 
 Compares the system's top-3 strain recommendations against a labeled relevance
 set (`relevance_set.json`). Used to measure regressions / improvements after
@@ -181,6 +184,8 @@ class LiveHTTPHarness:
             resp.raise_for_status()
             break
         body = resp.json()
+        if body.get("is_fallback") or body.get("warnings") or body.get("error"):
+            raise ValueError("Degraded chat response")
         strains = body.get("recommended_strains") or []
         names = [s.get("name") for s in strains if isinstance(s, dict) and s.get("name")]
         return names[:top_k]
@@ -227,6 +232,9 @@ class ProviderReport:
         self.aggregate = {
             "n_cases": len(self.cases),
             "n_errors": sum(1 for c in self.cases if c.error is not None),
+            "n_scored": len(precs),
+            "precision_at_3_all_cases": sum(precs) / len(self.cases) if self.cases else 0.0,
+            "mrr_at_5_all_cases": sum(mrrs) / len(self.cases) if self.cases else 0.0,
             "precision_at_3_mean": statistics.fmean(precs) if precs else 0.0,
             "precision_at_3_en": statistics.fmean(en_precs) if en_precs else 0.0,
             "precision_at_3_es": statistics.fmean(es_precs) if es_precs else 0.0,
@@ -433,9 +441,11 @@ def load_cases(
 def render_summary(report: ProviderReport) -> str:
     a = report.aggregate
     return (
-        f"\n=== Relevance benchmark — label={report.provider} ===\n"
+        f"\n=== Historical name agreement — label={report.provider} ===\n"
         f"  cases: {a.get('n_cases', 0)} (errors: {a.get('n_errors', 0)})\n"
-        f"  precision@3 mean: {a.get('precision_at_3_mean', 0):.3f}"
+        f"  all cases including errors: precision@3={a.get('precision_at_3_all_cases', 0):.3f}"
+        f" MRR@5={a.get('mrr_at_5_all_cases', 0):.3f}\n"
+        f"  scored cases ({a.get('n_scored', 0)}) precision@3: {a.get('precision_at_3_mean', 0):.3f}"
         f"  (en: {a.get('precision_at_3_en', 0):.3f},"
         f" es: {a.get('precision_at_3_es', 0):.3f})\n"
         f"  MRR@5: {a.get('mrr_at_5_mean', 0):.3f}\n"
@@ -508,6 +518,9 @@ async def generate_ground_truth(
 
 async def main_async() -> int:
     args = parse_args()
+    if args.runs < 1:
+        print("--runs must be positive", file=sys.stderr)
+        return 2
 
     if args.generate_ground_truth:
         return await generate_ground_truth(
@@ -540,7 +553,7 @@ async def main_async() -> int:
             json.dump(asdict(report), f, indent=2, ensure_ascii=False)
         print(f"Report written to {args.output}")
 
-    return 0
+    return int(report.aggregate["n_errors"] > 0)
 
 
 def main() -> int:

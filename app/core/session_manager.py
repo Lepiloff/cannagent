@@ -1,4 +1,6 @@
+import hashlib
 import json
+from redis.exceptions import WatchError
 import logging
 import uuid
 from contextlib import contextmanager, asynccontextmanager
@@ -9,6 +11,10 @@ from app.models.session import ConversationSession
 from app.core.cache import get_redis, get_async_redis
 
 logger = logging.getLogger(__name__)
+
+
+class RequestConflict(Exception):
+    """The same request ID was supplied for different input in a session."""
 
 
 class SessionLockTimeout(Exception):
@@ -189,96 +195,88 @@ class ImprovedSessionManager:
         )
         acquired = await lock.acquire(blocking=True)
         if not acquired:
-            logger.error(f"Async session lock timeout for {session_id}")
+            logger.error("Async session lock timeout")
             raise SessionLockTimeout(session_id)
         try:
-            yield
+            yield lock
         finally:
             try:
                 await lock.release()
             except Exception as e:
-                logger.warning(f"Error releasing async session lock for {session_id}: {e}")
+                logger.warning("Async session lock release failed (%s)", type(e).__name__)
 
     # ---------- Async methods (use redis.asyncio) ----------
 
     async def aget_or_restore_session(self, session_id: Optional[str]) -> ConversationSession:
-        """Async version of get_or_restore_session"""
         if not session_id:
-            logger.info("No session_id provided, creating new session")
             return self.create_new_session()
-
-        session = await self.aget_active_session(session_id)
-        if session:
-            logger.info(f"Retrieved active session (async): {session_id}")
-            return session
-
-        logger.info(f"Session {session_id} not active, attempting async restoration")
-        return await self.arestore_expired_session(session_id)
+        # A failed read must never overwrite active history with an empty session.
+        return (await self.aget_active_session(session_id)
+                or await self.arestore_expired_session(session_id))
 
     async def aget_active_session(self, session_id: str) -> Optional[ConversationSession]:
-        """Async version of get_active_session"""
-        try:
-            r = await get_async_redis()
-            session_data = await r.get(f"session:{session_id}")
-            if session_data:
-                session = ConversationSession.from_json(session_data)
-                session.update_activity()
-                return session
-        except Exception as e:
-            logger.error(f"Async error retrieving session {session_id}: {e}")
+        r = await get_async_redis()
+        data = await r.get(f"session:{session_id}")
+        if data:
+            session = ConversationSession.from_json(data)
+            session.update_activity()
+            return session
         return None
 
     async def arestore_expired_session(self, session_id: str) -> ConversationSession:
-        """Async version of restore_expired_session"""
-        session = ConversationSession(
-            session_id=session_id,
-            created_at=datetime.now(),
-            last_activity=datetime.now(),
-            is_restored=True
-        )
-        try:
-            r = await get_async_redis()
-            backup_data = await r.get(f"backup:{session_id}")
-            if backup_data:
-                preferences = json.loads(backup_data)
-                session.user_preferences = {
-                    k: set(v) if isinstance(v, list) else v
-                    for k, v in preferences.items()
-                }
-                logger.info(f"Restored preferences (async) for session {session_id}")
-            else:
-                logger.info(f"No backup preferences found for session {session_id}")
-        except Exception as e:
-            logger.error(f"Async error restoring preferences for {session_id}: {e}")
+        r = await get_async_redis()
+        data = await r.get(f"backup:{session_id}")
+        session = ConversationSession(session_id=session_id, is_restored=bool(data))
+        if data:
+            session.user_preferences = {
+                k: set(v) if isinstance(v, list) else v for k, v in json.loads(data).items()
+            }
         return session
 
-    async def asave_session_with_backup(self, session: ConversationSession):
-        """Async version of save_session_with_backup"""
-        try:
-            session.update_activity()
-            r = await get_async_redis()
+    @staticmethod
+    def _replay_key(session_id, request_id):
+        scope = json.dumps([session_id, str(request_id)]).encode()
+        return "chat:completed:" + hashlib.sha256(scope).hexdigest()
 
-            await r.setex(
-                f"session:{session.session_id}",
-                self.session_ttl,
-                session.to_json()
-            )
+    async def aget_completed(self, session_id, request_id, fingerprint):
+        r = await get_async_redis()
+        data = await r.get(self._replay_key(session_id, request_id))
+        if not data:
+            return None
+        entry = json.loads(data)
+        if entry["fingerprint"] != fingerprint:
+            raise RequestConflict()
+        return entry["response"]
 
-            if session.user_preferences:
-                preferences_backup = {
-                    k: list(v) if isinstance(v, set) else v
-                    for k, v in session.user_preferences.items()
-                }
-                await r.setex(
-                    f"backup:{session.session_id}",
-                    self.backup_ttl,
-                    json.dumps(preferences_backup)
-                )
-
-            logger.info(f"Session saved (async): {session.session_id}")
-        except Exception as e:
-            logger.error(f"Async error saving session {session.session_id}: {e}")
-            raise
+    async def asave_session_with_backup(
+        self, session: ConversationSession, *, lock=None, request_id=None,
+        fingerprint=None, response=None,
+    ):
+        """Commit history, preferences and replay data under the original lock lease."""
+        r = await get_async_redis()
+        session.update_activity()
+        sid = session.session_id
+        async with r.pipeline(transaction=True) as pipe:
+            try:
+                if lock is not None:
+                    # WATCH detects expiry or a successor between owned() and EXEC.
+                    if lock.name != f"lock:session:{sid}":
+                        raise SessionLockTimeout(sid)
+                    await pipe.watch(lock.name)
+                    if not await lock.owned():
+                        raise SessionLockTimeout(sid)
+                pipe.multi()
+                pipe.setex(f"session:{sid}", self.session_ttl, session.to_json())
+                if session.user_preferences:
+                    backup = {k: list(v) if isinstance(v, set) else v
+                              for k, v in session.user_preferences.items()}
+                    pipe.setex(f"backup:{sid}", self.backup_ttl, json.dumps(backup))
+                if request_id and response is not None:
+                    pipe.setex(self._replay_key(sid, request_id), min(600, self.session_ttl),
+                               json.dumps({"fingerprint": fingerprint, "response": response}))
+                await pipe.execute()
+            except WatchError:
+                raise SessionLockTimeout(sid) from None
 
 
 # Глобальный экземпляр менеджера сессий

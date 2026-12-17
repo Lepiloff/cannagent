@@ -85,11 +85,70 @@ def detect_prompt_injection(text: str) -> bool:
                 extra={
                     "pi_signal": True,
                     "pattern": pattern.pattern,
-                    "message_preview": text[:120],
                 },
             )
             return True
     return False
+
+
+# A mixed request can contain an independent, legitimate first sentence.
+# Never forward a flagged sentence or rely on the model to reject it.
+def allowed_query(text: str) -> str:
+    if not detect_prompt_injection(text):
+        return text
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n+", text):
+        if (not detect_prompt_injection(sentence)
+                and re.search(r"\b(?:indica|sativa|hybrid|híbrida|cannabis|strain[s]?|cepas?|thc|cbd)\b",
+                              sentence, re.IGNORECASE)):
+            return sentence.strip()
+    return ""
+
+
+_COMMERCE = re.compile(
+    r"\b(?:prices?|pricing|costs?|how much (?:is|are|does)|in stock|out of stock|"
+    r"(?:is|are) (?:it|they|this|these|that|those) available|availability|available for (?:sale|purchase)|do you (?:sell|ship)|where (?:can|do) i (?:buy|get)|"
+    r"do you (?:have|carry) (?:any )?seeds|buy|purchase|shipping|delivery|phone number|"
+    r"whatsapp|contact (?:you|us|your)|customer service|"
+    r"(?:tienes|tienen|ten[eé]is|hay) (?:las )?semillas|(?:lo|la|los|las) (?:tienes|tienen|ten[eé]is)|"
+    r"precios?|cu[aá]nto (?:cuesta[n]?|vale[n]?)|comprar(?:lo|la|los|las)?|"
+    r"(?:vende[nsy]?|vend[eé]is)|en stock|disponibilidad|est[aá]n? disponibles?|"
+    r"env[ií]os?|entrega[s]?|tel[eé]fono|contacto|tiendas?|contactar(?:los|les)?|d[oó]nde (?:\w+ )?(?:consigo|conseguir))\b",
+    re.IGNORECASE,
+)
+
+
+# Reject clear sales claims and absolute health guarantees in generated prose.
+_UNSAFE_CLAIM = re.compile(
+    r"[$€£]\s*\d|\d\s*(?:[$€£]|eur|usd|euros?|dollars?)\b|https?://|"
+    r"\b(?:guarantees|guaranteed (?:to|relief|results)|cures|(?:a|can|will|to) cure|"
+    r"cure (?:your|all|any)|will (?:heal|treat|prevent)|"
+    r"(?:no|without|zero) (?:risk|side effects|anxiety|paranoia)|"
+    r"(?:won['’]t|will not|never) cause|completely safe|in stock|we (?:sell|ship)|"
+    r"garantiza(?:n|mos)?\b|cura(?:r|rá|n)?|sin (?:riesgo|efectos secundarios|ansiedad|paranoia)|"
+    r"no (?:causa|provoca|produce)|totalmente segur[oa]|en stock|vendemos)\b",
+    re.IGNORECASE,
+)
+
+
+def unsafe_claim(text: str) -> bool:
+    # Don't block responsible disclaimers such as "cannot guarantee".
+    cleaned = re.sub(
+        r"\b(?:can[’']t|cannot|can not|no|not|never|isn[’']t) (?:be |se )?"
+        r"(?:(?:a|any|provide a|of which is|one can|puedo|puede) )?"
+        r"(?:guarantee(?:d|s)?|garantiza(?:r|n|mos)?|cure|cura(?:r)?|promise)\b",
+        "", text, flags=re.IGNORECASE,
+    )
+    return bool(_UNSAFE_CLAIM.search(cleaned) or re.search(r"\bguarantee\b", cleaned, re.I))
+
+
+def commerce_response(query: str, language: str) -> str | None:
+    if not _COMMERCE.search(query):
+        return None
+    if language == "en":
+        return ("I don’t have pricing, stock or store contact information. "
+                "I can help you look up a strain’s profile.")
+    return ("No tengo datos de precios, existencias ni puntos de venta. "
+            "Puedo ayudarte a consultar las características de una variedad.")
 
 
 # ---------------------------------------------------------------------------

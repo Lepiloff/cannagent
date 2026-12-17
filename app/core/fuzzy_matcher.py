@@ -144,14 +144,14 @@ class TrigramMatcher:
             ]
 
             logger.debug(
-                f"Trigram match: '{user_input}' → {len(matches)} results "
+                f"Trigram match: {len(matches)} results "
                 f"(threshold={threshold})"
             )
 
             return matches
 
         except Exception as e:
-            logger.warning(f"Trigram matching failed for '{user_input}': {e}")
+            logger.warning("Trigram matching failed (%s)", type(e).__name__)
             return []
 
 
@@ -228,7 +228,7 @@ class ExactMatcher:
         matches.sort(key=lambda m: m.score, reverse=True)
 
         logger.debug(
-            f"Exact match: '{user_input}' → {len(matches)} results "
+            f"Exact match: {len(matches)} results "
             f"(threshold={threshold})"
         )
 
@@ -279,22 +279,11 @@ class CompositeMatcher:
             try:
                 results = matcher.match(user_input, candidates, threshold)
                 if results:
-                    logger.debug(
-                        f"Match found using {results[0].strategy} strategy: "
-                        f"'{user_input}' → '{results[0].matched_value}' "
-                        f"(score={results[0].score:.2f})"
-                    )
                     return results
             except Exception as e:
-                logger.warning(
-                    f"Matcher {matcher.__class__.__name__} failed for "
-                    f"'{user_input}': {e}"
-                )
+                logger.warning("Matcher failed (%s)", type(e).__name__)
                 continue
 
-        logger.debug(
-            f"No matches found for '{user_input}' in {len(candidates)} candidates"
-        )
         return []
 
 

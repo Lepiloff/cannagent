@@ -1,5 +1,14 @@
 import asyncio
+import hashlib
+import json
 import logging
+import os
+import re
+import time
+import uuid
+from sqlalchemy.exc import SQLAlchemyError
+from contextlib import aclosing, asynccontextmanager
+from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from typing import AsyncIterator, List, Optional, Dict, Any
 from app.models.session import ConversationSession
@@ -19,11 +28,12 @@ from app.db.repository import StrainRepository
 from app.core.llm_registry import get_llm_registry
 
 # Streamlined RAG v4.0 Components
-from app.core.streamlined_analyzer import StreamlinedQueryAnalyzer, QueryAnalysis, FollowUpIntent
-from app.core.category_filter import FilterFactory, FilterChain
+from app.core.streamlined_analyzer import StreamlinedQueryAnalyzer, QueryAnalysis, FollowUpIntent, failure_reason
+from app.core.category_filter import FilterFactory
 from app.core.vector_search_service import VectorSearchService
 from app.core.cached_embedding import CachedEmbeddingProvider
 from app.core.cached_analyzer import CachedQueryAnalyzer
+from app.core.metrics import ANALYSIS_RESULTS, CHAT_ATTEMPTS, PIPELINE_DURATION, record_output_leakage
 
 # Deterministic Follow-up Executor (FIX-001)
 from app.core.follow_up_executor import FollowUpExecutor, detect_follow_up_intent_keywords
@@ -34,13 +44,68 @@ from app.core.taxonomy_init import get_taxonomy_system
 # Security
 from app.core.input_sanitizer import (
     check_output_leakage,
+    allowed_query,
+    commerce_response,
+    unsafe_claim,
     detect_prompt_injection,
     get_output_leakage_guard_chars,
 )
 
-import os
-
 logger = logging.getLogger(__name__)
+
+# Both SQL and the final veto need the same canonical term when the
+# analyzer returns the user's wording instead of a taxonomy label.
+_FEELING_ALIASES = {
+    "energética": "Energetic", "energéticas": "Energetic", "energético": "Energetic",
+    "energía": "Energetic", "energy": "Energetic", "relajado": "Relaxed",
+    "relajante": "Relaxed", "relax": "Relaxed", "relaxation": "Relaxed",
+    "creativity": "Creative", "focus": "Focused", "concentración": "Focused",
+    "concentracion": "Focused", "concentrarme": "Focused", "concentrarse": "Focused",
+    "concentrado": "Focused", "concentrada": "Focused", "enfocarme": "Focused",
+    "hambre": "Hungry", "somnolencia": "Sleepy", "dormir": "Sleepy",
+}
+
+_NEGATIVE_ALIASES = {
+    "anxiety": "Anxious", "ansiedad": "Anxious", "ansioso": "Anxious", "ansiosa": "Anxious",
+    "paranoia": "Paranoid", "paranoico": "Paranoid", "paranoica": "Paranoid",
+    "mareo": "Dizzy", "mareos": "Dizzy", "mareado": "Dizzy", "mareada": "Dizzy",
+    "dizziness": "Dizzy", "sequedad de boca": "Dry mouth", "boca seca": "Dry mouth",
+    "ojos secos": "Dry eyes", "cefalea": "Headache",
+}
+
+# Keep alternatives and ambiguous lists in semantic order in both locales.
+_ALTERNATIVE = re.compile(r"\b(?:or|either|o|u|cualquiera)\b|/", re.I)
+_CONJUNCTION = re.compile(r"\b(?:and|both|y|e|ambos|ambas)\b|[+&]", re.I)
+_EXCLUSION = re.compile(r"\b(?:without|avoid|avoiding|no|not|sin|evitar|evitando)\b", re.I)
+
+
+def _requests_combination(query: str) -> bool:
+    # "focus and creativity without anxiety or dizziness" still asks for both.
+    positive = _EXCLUSION.split(query, maxsplit=1)[0]
+    return bool(_CONJUNCTION.search(positive) and not _ALTERNATIVE.search(positive))
+
+
+def _excluded_effect_terms(values):
+    terms = {s.strip().lower() for s in values if s and s.strip()}
+    for aliases in (_FEELING_ALIASES, _NEGATIVE_ALIASES):
+        terms.update(aliases[t].lower() for t in list(terms) if t in aliases)
+    return terms
+
+
+def _enabled(key):
+    return os.getenv(key, "true").lower() in {"1", "true", "yes", "on"}
+
+
+class _RejectedOutput(Exception):
+    """The generator returned a forbidden claim or a prompt fragment."""
+
+
+@dataclass
+class _Turn:
+    analysis: QueryAnalysis
+    cards: list
+    filters: dict
+    generate: bool = False
 
 
 class SmartRAGService:
@@ -55,7 +120,7 @@ class SmartRAGService:
     - Context-aware session management
     """
 
-    def __init__(self, repository: Optional[StrainRepository] = None):
+    def __init__(self, repository: Optional[StrainRepository] = None, *, db_executor=None):
         self.repository = repository
         self.session_manager = get_session_manager()
 
@@ -80,8 +145,15 @@ class SmartRAGService:
         fuzzy_matcher = None
         taxonomy_system = get_taxonomy_system()
         if taxonomy_system:
-            context_builder = taxonomy_system.context_builder
-            fuzzy_matcher = taxonomy_system.fuzzy_matcher
+            from app.core.context_builder import ContextBuilder
+            from app.core.fuzzy_matcher import create_composite_matcher
+            from app.core.taxonomy_cache import TaxonomyCache
+            from app.db.taxonomy_repository import TaxonomyRepository
+
+            # Never share the startup SQLAlchemy session across concurrent requests.
+            self.taxonomy_cache = TaxonomyCache(TaxonomyRepository(repository.db), taxonomy_system.cache.redis)
+            context_builder = ContextBuilder(self.taxonomy_cache)
+            fuzzy_matcher = create_composite_matcher(repository.db)
             logger.info("Using ContextBuilder and FuzzyMatcher with DB taxonomy")
         else:
             logger.warning("Taxonomy system not initialized - using hardcoded taxonomy and ILIKE fallback")
@@ -93,7 +165,7 @@ class SmartRAGService:
             context_builder=context_builder,
             analysis_provider=registry.get_analysis_provider(),
             response_provider=registry.get_response_provider(),
-            prompt_strategy=registry.get_prompt_strategy(),
+            prompt_strategy=registry.get_prompt_strategy(), db_executor=db_executor,
         )
         self.streamlined_analyzer = CachedQueryAnalyzer(_analyzer, cache_service)
         self.fuzzy_matcher = fuzzy_matcher
@@ -117,15 +189,15 @@ class SmartRAGService:
         # Check longest names first to avoid partial matches (e.g. "Haze" vs "Purple Haze")
         indexed = sorted(enumerate(session_strains), key=lambda x: len(x[1].name or ""), reverse=True)
         for i, strain in indexed:
-            if strain.name and strain.name.lower() in query_lower:
+            if strain.name and re.search(r"(?<!\w)" + re.escape(strain.name.lower()) + r"(?!\w)", query_lower):
                 return i
         return None
 
     @staticmethod
     def _resolve_strains_in_session(names: List[str], session_strains) -> list:
         """Return the subset of session_strains that match any of the given names (case-insensitive)."""
-        target = {n.lower() for n in names}
-        return [s for s in session_strains if s.name and s.name.lower() in target]
+        lookup = {s.name.lower(): s for s in session_strains if s.name}
+        return [lookup[n.lower()] for n in names if n.lower() in lookup]
 
     @staticmethod
     def _reclassify_if_strain_mentioned(analysis, query: str, session_strains):
@@ -136,18 +208,13 @@ class SmartRAGService:
         Catches cases like "Cuéntame sobre la variedad Chocolope" being wrongly
         classified as is_search_query=False by the analysis model.
         """
-        if analysis.is_search_query:
+        if analysis.is_search_query or analysis.failure_reason:
             return  # already classified correctly
 
         # Check if query mentions a session strain by name
         if session_strains:
             idx = SmartRAGService._find_mentioned_strain(query, session_strains)
             if idx is not None:
-                strain_name = session_strains[idx].name
-                logger.info(
-                    f"🔄 Reclassify: non-search → follow-up describe "
-                    f"(query mentions session strain '{strain_name}')"
-                )
                 analysis.is_search_query = True
                 analysis.is_follow_up = True
                 analysis.follow_up_intent = FollowUpIntent(
@@ -157,37 +224,18 @@ class SmartRAGService:
 
         # Check if analysis already detected a specific strain name
         if analysis.specific_strain_name:
-            logger.info(
-                f"🔄 Reclassify: non-search → specific strain query "
-                f"(specific_strain_name='{analysis.specific_strain_name}')"
-            )
             analysis.is_search_query = True
 
     @staticmethod
-    def _build_strain_info(strains, limit: int = 5) -> list:
-        """Build enriched strain info dicts for mini-prompt response generation."""
-        info = []
-        for s in strains[:limit]:
-            d = {
-                'name': s.name,
-                'category': s.category or '?',
-                'thc': str(s.thc) if s.thc else 'N/A',
-            }
-            # Enrich with loaded relationships (available after joinedload)
-            if hasattr(s, 'flavors') and s.flavors:
-                d['flavors'] = '/'.join(
-                    getattr(f, 'name', '') for f in s.flavors[:3]
-                )
-            if hasattr(s, 'feelings') and s.feelings:
-                d['effects'] = '/'.join(
-                    getattr(f, 'name', '') for f in s.feelings[:3]
-                )
-            if hasattr(s, 'helps_with') and s.helps_with:
-                d['helps_with'] = '/'.join(
-                    getattr(h, 'name', '') for h in s.helps_with[:3]
-                )
-            info.append(d)
-        return info
+    def _build_strain_info(cards, limit: int = 5) -> list:
+        """Use the exact same localized facts and order as the UI."""
+        facts = []
+        for card in cards[:limit]:
+            item = {key: getattr(card, key) for key in ("id", "name", "category", "thc", "cbd", "cbg")}
+            for key in ("feelings", "flavors", "negatives", "terpenes"):
+                item[key] = [tag.name for tag in getattr(card, key)]
+            facts.append(item)
+        return facts
 
     @staticmethod
     def _off_topic_response(language: Optional[str]) -> str:
@@ -225,7 +273,10 @@ class SmartRAGService:
     @classmethod
     def _sanitize_user_visible_text(cls, text: str, language: Optional[str]) -> str:
         """Replace leaked output with a safe fallback before showing or saving it."""
+        if text and unsafe_claim(text):
+            return cls._security_fallback(language)
         if text and check_output_leakage(text):
+            record_output_leakage()
             logger.warning("Output leakage blocked before response delivery")
             return cls._security_fallback(language)
         return text
@@ -273,14 +324,16 @@ class SmartRAGService:
         cls,
         chunk_iter: AsyncIterator[str],
         language: Optional[str],
+        *, reject_unsafe=False,
     ) -> AsyncIterator[str]:
         """Emit only text that is safe to show to the client.
 
         Retains a trailing window so leakage signatures split across chunk
         boundaries can be detected before any matching fragment is emitted.
         """
-        guard_chars = get_output_leakage_guard_chars()
+        guard_chars = max(48, get_output_leakage_guard_chars())
         pending = ""
+        reviewed = ""
         emitted_any = False
 
         async for chunk in chunk_iter:
@@ -289,8 +342,16 @@ class SmartRAGService:
 
             pending += chunk
 
-            if check_output_leakage(pending):
-                logger.warning("Output leakage blocked before streaming to client")
+            # The output token cap bounds this buffer. A sliding lookbehind
+            # alone can lose the "not" in "not guaranteed" between chunks.
+            reviewed += chunk
+            leaked = check_output_leakage(reviewed)
+            if leaked or unsafe_claim(reviewed):
+                if leaked:
+                    record_output_leakage()
+                if reject_unsafe:
+                    raise _RejectedOutput()
+                logger.warning("Unsafe output blocked before streaming to client")
                 if not emitted_any:
                     yield cls._security_fallback(language)
                 return
@@ -302,901 +363,456 @@ class SmartRAGService:
                     yield safe_prefix
                 pending = pending[-guard_chars:]
 
-        if not pending:
-            return
-
-        if check_output_leakage(pending):
-            logger.warning("Output leakage blocked before streaming to client")
-            if not emitted_any:
-                yield cls._security_fallback(language)
-            return
-
-        yield pending
+        if pending:
+            yield pending
 
     async def aprocess_contextual_query(
-        self,
-        query: str,
-        session_id: Optional[str] = None,
-        language: Optional[str] = None,
-        history: Optional[List[str]] = None,
-        source_platform: Optional[str] = None
+        self, query: str, session_id=None, language=None, history=None, source_platform=None,
+        request_id=None,
     ) -> ChatResponse:
-        """
-        Async entry point for query processing.
-
-        Granular async pipeline:
-        - LLM calls run as native async (no thread needed)
-        - DB calls run in a dedicated single-thread executor (thread safety)
-        - Redis session ops run as native async
-        """
-        logger.info(f"Async processing query: {query[:50]}...")
-
-        async with self.session_manager.async_session_lock(session_id):
-            session = await self.session_manager.aget_or_restore_session(session_id)
-
-            loop = asyncio.get_event_loop()
-            db_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="db-req")
-            db_ref = [None]
-
-            def _init_db():
-                from app.db.database import SessionLocal
-                db = SessionLocal()
-                db_ref[0] = db
-                repo = StrainRepository(db)
-                return SmartRAGService(repo)
-
-            db_svc = await loop.run_in_executor(db_executor, _init_db)
-
-            try:
-                return await self._async_streamlined_process_query(
-                    query, session, language, db_svc, db_executor
-                )
-            finally:
-                if db_ref[0]:
-                    await loop.run_in_executor(db_executor, db_ref[0].close)
-                db_executor.shutdown(wait=False)
-
-    async def _async_streamlined_process_query(
-        self,
-        query: str,
-        session: ConversationSession,
-        explicit_language: Optional[str],
-        db_svc: 'SmartRAGService',
-        db_executor: ThreadPoolExecutor,
-    ) -> ChatResponse:
-        """
-        Async version of _streamlined_process_query.
-
-        Same branching logic, but:
-        - LLM calls are native async (aanalyze_query, agenerate_response_only, agenerate_embedding)
-        - DB calls go through run_in_executor(db_executor) for thread safety
-        - Session save is native async Redis
-        """
-        loop = asyncio.get_event_loop()
-
-        def run_db(fn, *args):
-            return loop.run_in_executor(db_executor, fn, *args)
-
-        logger.info(f"🚀 Async Streamlined RAG v4.0: Processing query '{query[:50]}...'")
-
-        # --- Setup (CPU only) ---
-        detected_language = db_svc._determine_language(explicit_language, session)
-        logger.info(f"Language determined: {detected_language} (explicit: {explicit_language}, session: {session.detected_language})")
-
-        # --- Fast pre-filter: skip LLM for obvious non-search queries ---
-        quick_response = self._try_quick_response(query, detected_language)
-        if quick_response is not None:
-            logger.info("⚡ Quick response (pre-filter) - skipping LLM")
-            analysis = QueryAnalysis(
-                detected_category=None,
-                is_search_query=False,
-                natural_response=quick_response["response"],
-                suggested_follow_ups=quick_response["follow_ups"],
-                detected_language=detected_language,
-                confidence=0.95,
-            )
-            db_svc._update_session_streamlined(session, query, analysis, [])
-            await self.session_manager.asave_session_with_backup(session)
-            return await run_db(
-                db_svc._build_streamlined_response,
-                analysis, [], session,
-                {"is_search_query": False, "reason": "quick_pre_filter"}
-            )
-
-        session_context = db_svc._build_session_context(session)
-
-        # DB: get session strains for context
-        session_strains = await run_db(db_svc._get_session_strains, session)
-
-        # Build analysis context (CPU)
-        analysis_context = session_context.copy()
-        if session_strains:
-            analysis_context['recommended_strains'] = [
-                f"{s.name} ({s.category}, THC: {s.thc}%)"
-                for s in session_strains[:5]
-            ]
-        else:
-            analysis_context['recommended_strains'] = []
-
-        logger.info(f"Context for LLM: strains={len(session_strains)}, recommended_strains={analysis_context['recommended_strains']}")
-
-        # --- ASYNC LLM: Analysis (~1-2s, no thread) ---
-        try:
-            analysis = await db_svc.streamlined_analyzer.aanalyze_query(
-                user_query=query,
-                session_context=analysis_context,
-                found_strains=None,
-                explicit_language=detected_language
-            )
-            logger.info(f"Analysis: category={analysis.detected_category}, is_follow_up={analysis.is_follow_up}, language={analysis.detected_language}")
-        except Exception as e:
-            logger.error(f"Async streamlined analysis failed: {e}", exc_info=True)
-            analysis = QueryAnalysis(
-                detected_category=None,
-                thc_level=None,
-                cbd_level=None,
-                is_search_query=True,
-                is_follow_up=False,
-                natural_response="I can help you find the right strain.",
-                suggested_follow_ups=[],
-                detected_language=detected_language,
-                confidence=0.5
-            )
-
-        # Safety net: reclassify if LLM missed a strain mention
-        self._reclassify_if_strain_mentioned(analysis, query, session_strains)
-        analysis = self._apply_off_topic_override(analysis, detected_language)
-        analysis = self._apply_non_search_security_override(
-            query, analysis, detected_language
-        )
-
-        # --- Branch: non-search ---
-        if not analysis.is_search_query:
-            logger.info("❌ Non-search query detected - returning text-only response")
-            db_svc._update_session_streamlined(session, query, analysis, [])
-            await self.session_manager.asave_session_with_backup(session)
-            return await run_db(
-                db_svc._build_streamlined_response,
-                analysis, [], session,
-                {
-                    "is_search_query": False,
-                    "reason": "off_topic" if analysis.is_off_topic else "greeting_or_general_question",
-                }
-            )
-
-        # --- Context inheritance: "otras opciones" / "more options" ---
-        if (analysis.is_search_query and not analysis.is_follow_up
-                and session.last_search_context
-                and SmartRAGService._should_inherit_search_context(query, analysis)):
-            ctx = session.last_search_context
-            SmartRAGService._inherit_search_context_into(analysis, ctx)
-            logger.info(f"🔗 Search context inherited: {ctx}")
-
-        # --- Branch: follow-up (deterministic, CPU + DB for response building) ---
-        # Override: "similar strains" after a specific-strain (1-result) context = new search
-        _similar_keywords = ("similar", "like this", "like these", "more like", "same kind", "alike")
-        if (analysis.is_follow_up and len(session_strains) <= 1
-                and any(kw in query.lower() for kw in _similar_keywords)):
-            logger.info("🔄 Override follow-up → new search (similar strains with minimal context)")
-            analysis.is_follow_up = False
-
-        # Override: new attributes/criteria introduced → new search, not follow-up
-        if analysis.is_follow_up and SmartRAGService._introduces_new_search_criteria(analysis):
-            logger.info("🔄 Override follow-up → new search (new attributes detected)")
-            analysis.is_follow_up = False
-
-        # Override: specific strain(s) requested — resolve against session first
-        if analysis.is_follow_up and analysis.specific_strain_names and session_strains:
-            resolved = self._resolve_strains_in_session(analysis.specific_strain_names, session_strains)
-            if len(resolved) == len(analysis.specific_strain_names):
-                # All requested strains found in session → narrow session to just these
-                logger.info(
-                    f"🎯 Narrowing follow-up to {len(resolved)} named strain(s) from session"
-                )
-                session_strains = resolved
-            else:
-                # Not all found → escape follow-up, use specific strain DB lookup
-                logger.info(
-                    f"🔄 Override follow-up → specific strain "
-                    f"({[n for n in analysis.specific_strain_names if not any(s.name.lower() == n.lower() for s in resolved)]} not in session)"
-                )
-                analysis.is_follow_up = False
-                analysis.follow_up_intent = None
-
-        if analysis.is_follow_up and session_strains:
-            logger.info("🔄 Follow-up query detected - using deterministic executor")
-            intent = analysis.follow_up_intent
-            if not intent:
-                logger.info("No follow_up_intent from LLM, using keyword detection")
-                intent = detect_follow_up_intent_keywords(query)
-
-            # "tell me about [strain name]" → select that strain from session + LLM description
-            _wants_strain_description = False
-            if intent.action == "describe":
-                mentioned_idx = self._find_mentioned_strain(query, session_strains)
-                if mentioned_idx is not None:
-                    logger.info(f"🎯 Follow-up describe mentions '{session_strains[mentioned_idx].name}' → select")
-                    intent = FollowUpIntent(action="select", strain_indices=[mentioned_idx])
-                    _wants_strain_description = True
-
-            # Determine if executor can handle this intent precisely
-            # compare/sort by THC/CBD/CBG and select → deterministic (exact numbers)
-            # Everything else (describe, filter, semantic compare) → LLM mini-prompt
-            _numeric_fields = {"thc", "cbd", "cbg"}
-            _executor_is_precise = (
-                (intent.action == "select" and not _wants_strain_description)
-                or (intent.action in ("compare", "sort") and intent.field in _numeric_fields)
-            )
-            _use_llm_fallback = not _executor_is_precise
-
-            result_strains, deterministic_response = db_svc.follow_up_executor.execute(
-                intent=intent,
-                session_strains=session_strains,
-                language=analysis.detected_language
-            )
-
-            if _use_llm_fallback:
-                logger.info("🤖 Follow-up uses LLM fallback for semantic response")
-                try:
-                    strain_info = self._build_strain_info(result_strains)
-                    llm_response = await db_svc.streamlined_analyzer.agenerate_response_only(
-                        query=query,
-                        strains=strain_info,
-                        language=analysis.detected_language
-                    )
-                    analysis.natural_response = llm_response
-                except Exception as e:
-                    logger.warning(f"LLM fallback for follow-up failed: {e}")
-                    analysis.natural_response = deterministic_response
-            else:
-                analysis.natural_response = deterministic_response
-
-            db_svc._update_session_streamlined(session, query, analysis, result_strains)
-            await self.session_manager.asave_session_with_backup(session)
-            return await run_db(
-                db_svc._build_streamlined_response,
-                analysis, result_strains, session,
-                {"is_search_query": True, "is_follow_up": True, "deterministic_executor": True}
-            )
-
-        # --- Branch: specific strain(s) (DB + async embedding fallback) ---
-        if analysis.specific_strain_names:
-            logger.info(f"🎯 Specific strain query detected: {analysis.specific_strain_names}")
-
-            requested_count = len(analysis.specific_strain_names)
-
-            def _find_specific_strains():
-                from sqlalchemy import or_
-                conditions = [StrainModel.name.ilike(n) for n in analysis.specific_strain_names]
-                found = db_svc.repository.db.query(StrainModel).filter(
-                    or_(*conditions),
-                    StrainModel.active == True
-                ).all()
-                if found:
-                    logger.info(f"✅ Found {len(found)}/{requested_count} specific strain(s): {[s.name for s in found]}")
-                    # Check how many are still missing
-                    found_lower = {s.name.lower() for s in found}
-                    missing = [n for n in analysis.specific_strain_names if n.lower() not in found_lower]
-                    return found, missing
-                else:
-                    logger.warning(f"❌ Specific strain(s) {analysis.specific_strain_names} not found - searching closest match")
-                    return [], analysis.specific_strain_names
-
-            exact_matches, missing_names = await run_db(_find_specific_strains)
-
-            if missing_names:
-                # Resolve missing names via vector search
-                logger.info(f"🔍 Resolving {len(missing_names)} missing strain(s) via vector search: {missing_names}")
-                all_strains = await run_db(
-                    lambda: db_svc.repository.db.query(StrainModel).filter(StrainModel.active == True).all()
-                )
-                # Exclude already found strains from the pool
-                exact_ids = {s.id for s in exact_matches}
-                pool = [s for s in all_strains if s.id not in exact_ids]
-                if pool:
-                    # Embed the missing names for better vector relevance
-                    search_text = ", ".join(missing_names)
-                    query_emb = await db_svc.vector_search.llm.agenerate_embedding(search_text)
-                    vector_matches = await run_db(
-                        db_svc.vector_search._search_with_embedding,
-                        query_emb, pool, analysis.detected_language, len(missing_names)
-                    )
-                    result_strains = exact_matches + vector_matches
-                else:
-                    result_strains = exact_matches
-            else:
-                result_strains = exact_matches
-
-            # Generate accurate response from actual DB data
-            if result_strains:
-                try:
-                    strain_info = self._build_strain_info(result_strains)
-                    analysis.natural_response = await db_svc.streamlined_analyzer.agenerate_response_only(
-                        query=query, strains=strain_info, language=analysis.detected_language
-                    )
-                except Exception as e:
-                    logger.warning(f"Mini-prompt for specific strain failed: {e}")
-
-            db_svc._update_session_streamlined(session, query, analysis, result_strains)
-            await self.session_manager.asave_session_with_backup(session)
-            return await run_db(
-                db_svc._build_streamlined_response,
-                analysis, result_strains, session,
-                {"is_search_query": True, "specific_strain_query": True, "strain_names": analysis.specific_strain_names}
-            )
-
-        # --- Main search path ---
-
-        # DB: Build filters + apply + attribute filtering
-        def _db_filter_phase():
-            filter_params = {'is_search_query': True}
-
-            if analysis.detected_category:
-                filter_params['category'] = analysis.detected_category
-
-            if analysis.thc_level == "low":
-                filter_params['max_thc'] = 10
-            elif analysis.thc_level == "medium":
-                filter_params['min_thc'] = 10
-                filter_params['max_thc'] = 20
-            elif analysis.thc_level == "high":
-                filter_params['min_thc'] = 20
-
-            if analysis.cbd_level == "low":
-                filter_params['max_cbd'] = 3
-            elif analysis.cbd_level == "medium":
-                filter_params['min_cbd'] = 3
-                filter_params['max_cbd'] = 10
-            elif analysis.cbd_level == "high":
-                filter_params['min_cbd'] = 7
-
-            filter_chain = db_svc.filter_factory.create_from_params(filter_params)
-            logger.info(f"Filters: {filter_chain.get_filter_names()}")
-
-            base_query = db_svc.repository.db.query(StrainModel)
-            filtered_query = filter_chain.apply(base_query)
-            candidates = filtered_query.all()
-
-            logger.info(f"SQL filtering (category/THC/CBD): {len(candidates)} candidates")
-
-            if candidates and (analysis.required_flavors or analysis.required_effects or
-                              analysis.required_helps_with or analysis.exclude_negatives or
-                              analysis.excluded_feelings or analysis.excluded_flavors or
-                              analysis.required_terpenes):
-                original_count = len(candidates)
-                candidates = db_svc._apply_attribute_filters(candidates, analysis, filter_params)
-                logger.info(f"After attribute filtering: {len(candidates)} candidates (was {original_count})")
-
-                if not candidates:
-                    logger.warning("Attribute filters too strict - falling back to category/THC/CBD results")
-                    candidates = filtered_query.all()
-                    filter_params['attribute_fallback'] = True
-
-            return candidates, filter_params
-
-        candidates, filter_params = await run_db(_db_filter_phase)
-
-        # Handle no-candidates fallback (DB)
-        fallback_used = False
-        if not candidates:
-                fallback_used = True
-
-                def _fallback_candidates():
-                    nonlocal candidates
-                    if analysis.thc_level or analysis.cbd_level:
-                        logger.warning("No candidates with THC/CBD filters, retrying with category only")
-                        fallback_params = {}
-                        if analysis.detected_category:
-                            fallback_params['category'] = analysis.detected_category
-                        fallback_chain = db_svc.filter_factory.create_from_params(fallback_params)
-                        base_q = db_svc.repository.db.query(StrainModel)
-                        fb_candidates = fallback_chain.apply(base_q).all()
-                        logger.info(f"Fallback filtering (category only): {len(fb_candidates)} candidates")
-                        if fb_candidates:
-                            return fb_candidates
-
-                    logger.warning("No candidates even with category only, using all active strains")
-                    return db_svc.repository.db.query(StrainModel).filter(
-                        StrainModel.active == True
-                    ).all()
-
-                candidates = await run_db(_fallback_candidates)
-
-        # ASYNC: Vector search — embedding (cached via CachedEmbeddingProvider) + DB distance
-        if candidates:
-            try:
-                query_embedding = await db_svc.vector_search.llm.agenerate_embedding(query)
-                if not query_embedding or len(query_embedding) == 0:
-                    raise ValueError("Empty embedding received from LLM")
-
-                result_strains = await run_db(
-                    db_svc.vector_search._search_with_embedding,
-                    query_embedding, candidates, analysis.detected_language, 5
-                )
-                logger.info(f"Vector search: {len(result_strains)} results")
-                # Defensive post-filter: drops any strain that slipped through and
-                # violates excluded_feelings/excluded_flavors (mainly when attribute
-                # SQL filter fell back). Re-fetches a wider pool to top up if needed.
-                result_strains = await db_svc._apply_soft_exclude_post_filter(
-                    result_strains, candidates, analysis,
-                    run_db, db_svc, query_embedding,
-                )
-            except Exception as e:
-                logger.error(f"Async vector search failed: {e}", exc_info=True)
-                result_strains = candidates[:5]
-        else:
-            result_strains = []
-
-        # ASYNC LLM: Response generation with real strain names (~0.5-1s, no thread)
-        if result_strains:
-            try:
-                strain_info = self._build_strain_info(result_strains)
-                improved_response = await db_svc.streamlined_analyzer.agenerate_response_only(
-                    query=query,
-                    strains=strain_info,
-                    language=detected_language
-                )
-                analysis.natural_response = improved_response
-            except Exception as e:
-                logger.warning(f"Async mini-prompt re-analysis failed: {e}")
-
-        # Fallback notice
-        if fallback_used and result_strains:
-            if analysis.detected_language == 'es':
-                notice = "ℹ️ No encontré coincidencias exactas. Aquí están las opciones más cercanas:\n\n"
-            else:
-                notice = "ℹ️ No exact matches found. Here are the closest options:\n\n"
-            analysis.natural_response = notice + analysis.natural_response
-
-        # Update session (CPU)
-        db_svc._update_session_streamlined(session, query, analysis, result_strains)
-
-        # ASYNC: Session save (Redis)
-        await self.session_manager.asave_session_with_backup(session)
-
-        # DB: Build response (needs DB for lazy-loaded relationships)
-        return await run_db(
-            db_svc._build_streamlined_response,
-            analysis, result_strains, session, filter_params
-        )
+        """Consume the same turn as SSE, with a single blocking generator call."""
+        events = self._query_events(query, session_id, language, request_id, streaming=False)
+        async with aclosing(events):
+            async for event in events:
+                if event["type"] == "metadata":
+                    return ChatResponse.model_validate(event["data"])
+        raise RuntimeError("Missing chat response")
 
     async def aprocess_contextual_query_streaming(
-        self,
-        query: str,
-        session_id: Optional[str] = None,
-        language: Optional[str] = None,
-        history: Optional[List[str]] = None,
-        source_platform: Optional[str] = None
+        self, query: str, session_id=None, language=None, history=None, source_platform=None,
+        request_id=None,
     ):
-        """
-        Streaming version of aprocess_contextual_query.
+        events = self._query_events(query, session_id, language, request_id, streaming=True)
+        async with aclosing(events):
+            async for event in events:
+                yield event
 
-        Yields JSON-serializable dicts:
-        1. First yield: {"type": "metadata", ...} with strains, filters, session_id etc.
-        2. Subsequent yields: {"type": "response_chunk", "text": "..."} with streaming text
-        3. Final yield: {"type": "done"}
+    @asynccontextmanager
+    async def _db_worker(self):
+        """Keep the request's SQLAlchemy session and all lazy loads on one thread."""
+        from app.db.database import SessionLocal
 
-        The non-streaming pipeline runs analysis → DB → vector search as normal,
-        then streams only the mini-prompt response generation.
-        """
-        import json as _json
+        loop = asyncio.get_running_loop()
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chat-db")
+        db = None
 
-        logger.info(f"Streaming processing query: {query[:50]}...")
+        def run_db(fn, *args):
+            return loop.run_in_executor(executor, fn, *args)
 
-        async with self.session_manager.async_session_lock(session_id):
-            session = await self.session_manager.aget_or_restore_session(session_id)
+        def init():
+            nonlocal db
+            db = SessionLocal()
+            return SmartRAGService(StrainRepository(db), db_executor=executor)
 
-            loop = asyncio.get_event_loop()
-            db_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="db-stream")
-            db_ref = [None]
+        def close():
+            if db is not None:
+                db.close()
 
-            def _init_db():
-                from app.db.database import SessionLocal
-                db = SessionLocal()
-                db_ref[0] = db
-                repo = StrainRepository(db)
-                return SmartRAGService(repo)
-
-            db_svc = await loop.run_in_executor(db_executor, _init_db)
-
-            def run_db(fn, *args):
-                return loop.run_in_executor(db_executor, fn, *args)
-
+        try:
+            yield await run_db(init), run_db
+        finally:
+            # Even cancellation during init queues cleanup after the outstanding work.
             try:
-                detected_language = db_svc._determine_language(language, session)
-
-                # Quick pre-filter
-                quick_response = self._try_quick_response(query, detected_language)
-                if quick_response is not None:
-                    analysis = QueryAnalysis(
-                        detected_category=None,
-                        is_search_query=False,
-                        natural_response=quick_response["response"],
-                        suggested_follow_ups=quick_response["follow_ups"],
-                        detected_language=detected_language,
-                        confidence=0.95,
-                    )
-                    db_svc._update_session_streamlined(session, query, analysis, [])
-                    await self.session_manager.asave_session_with_backup(session)
-                    response = await run_db(
-                        db_svc._build_streamlined_response,
-                        analysis, [], session,
-                        {"is_search_query": False, "reason": "quick_pre_filter"}
-                    )
-                    yield {"type": "metadata", "data": _json.loads(response.model_dump_json())}
-                    yield {"type": "done"}
-                    return
-
-                session_context = db_svc._build_session_context(session)
-                session_strains = await run_db(db_svc._get_session_strains, session)
-
-                analysis_context = session_context.copy()
-                if session_strains:
-                    analysis_context['recommended_strains'] = [
-                        f"{s.name} ({s.category}, THC: {s.thc}%)"
-                        for s in session_strains[:5]
-                    ]
-                else:
-                    analysis_context['recommended_strains'] = []
-
-                # LLM Analysis
-                try:
-                    analysis = await db_svc.streamlined_analyzer.aanalyze_query(
-                        user_query=query,
-                        session_context=analysis_context,
-                        found_strains=None,
-                        explicit_language=detected_language
-                    )
-                except Exception as e:
-                    logger.error(f"Streaming analysis failed: {e}", exc_info=True)
-                    analysis = QueryAnalysis(
-                        detected_category=None, is_search_query=True, is_follow_up=False,
-                        natural_response="I can help you find the right strain.",
-                        suggested_follow_ups=[], detected_language=detected_language, confidence=0.5
-                    )
-
-                # Safety net: reclassify if LLM missed a strain mention
-                self._reclassify_if_strain_mentioned(analysis, query, session_strains)
-                analysis = self._apply_off_topic_override(analysis, detected_language)
-                analysis = self._apply_non_search_security_override(
-                    query, analysis, detected_language
-                )
-
-                # Non-search branch
-                if not analysis.is_search_query:
-                    db_svc._update_session_streamlined(session, query, analysis, [])
-                    await self.session_manager.asave_session_with_backup(session)
-                    response = await run_db(
-                        db_svc._build_streamlined_response,
-                        analysis, [], session,
-                        {
-                            "is_search_query": False,
-                            "reason": "off_topic" if analysis.is_off_topic else "greeting_or_general_question",
-                        }
-                    )
-                    yield {"type": "metadata", "data": _json.loads(response.model_dump_json())}
-                    yield {"type": "done"}
-                    return
-
-                # Context inheritance: "otras opciones" / "more options"
-                if (analysis.is_search_query and not analysis.is_follow_up
-                        and session.last_search_context
-                        and SmartRAGService._should_inherit_search_context(query, analysis)):
-                    ctx = session.last_search_context
-                    SmartRAGService._inherit_search_context_into(analysis, ctx)
-                    logger.info(f"🔗 Search context inherited: {ctx}")
-
-                # Follow-up branch
-                # Override: "similar strains" after a specific-strain (1-result) context = new search
-                _similar_keywords = ("similar", "like this", "like these", "more like", "same kind", "alike")
-                if (analysis.is_follow_up and len(session_strains) <= 1
-                        and any(kw in query.lower() for kw in _similar_keywords)):
-                    logger.info("🔄 Override follow-up → new search (similar strains with minimal context)")
-                    analysis.is_follow_up = False
-
-                # Override: new attributes/criteria introduced → new search, not follow-up
-                if analysis.is_follow_up and SmartRAGService._introduces_new_search_criteria(analysis):
-                    logger.info("🔄 Override follow-up → new search (new attributes detected)")
-                    analysis.is_follow_up = False
-
-                # Override: specific strain(s) requested — resolve against session first
-                if analysis.is_follow_up and analysis.specific_strain_names and session_strains:
-                    resolved = self._resolve_strains_in_session(analysis.specific_strain_names, session_strains)
-                    if len(resolved) == len(analysis.specific_strain_names):
-                        logger.info(
-                            f"🎯 Narrowing follow-up to {len(resolved)} named strain(s) from session"
-                        )
-                        session_strains = resolved
-                    else:
-                        logger.info(
-                            f"🔄 Override follow-up → specific strain "
-                            f"({[n for n in analysis.specific_strain_names if not any(s.name.lower() == n.lower() for s in resolved)]} not in session)"
-                        )
-                        analysis.is_follow_up = False
-                        analysis.follow_up_intent = None
-
-                if analysis.is_follow_up and session_strains:
-                    from app.core.follow_up_executor import detect_follow_up_intent_keywords
-                    intent = analysis.follow_up_intent
-                    if not intent:
-                        intent = detect_follow_up_intent_keywords(query)
-
-                    # "tell me about [strain name]" → select that strain + LLM description
-                    _wants_strain_description = False
-                    if intent.action == "describe":
-                        mentioned_idx = self._find_mentioned_strain(query, session_strains)
-                        if mentioned_idx is not None:
-                            logger.info(f"🎯 Follow-up describe mentions '{session_strains[mentioned_idx].name}' → select")
-                            intent = FollowUpIntent(action="select", strain_indices=[mentioned_idx])
-                            _wants_strain_description = True
-
-                    _numeric_fields = {"thc", "cbd", "cbg"}
-                    _executor_is_precise = (
-                        (intent.action == "select" and not _wants_strain_description)
-                        or (intent.action in ("compare", "sort") and intent.field in _numeric_fields)
-                    )
-                    _use_llm_fallback = not _executor_is_precise
-
-                    result_strains, deterministic_response = db_svc.follow_up_executor.execute(
-                        intent=intent, session_strains=session_strains, language=analysis.detected_language
-                    )
-
-                    # Save session before streaming
-                    analysis.natural_response = "..."
-                    db_svc._update_session_streamlined(session, query, analysis, result_strains)
-                    await self.session_manager.asave_session_with_backup(session)
-
-                    # Metadata (empty response — text comes via response_chunk)
-                    response = await run_db(
-                        db_svc._build_streamlined_response,
-                        analysis, result_strains, session,
-                        {"is_search_query": True, "is_follow_up": True, "deterministic_executor": True}
-                    )
-                    metadata_dict = _json.loads(response.model_dump_json())
-                    metadata_dict["response"] = ""
-                    yield {"type": "metadata", "data": metadata_dict}
-
-                    # Stream the response text
-                    full_response = ""
-                    if _use_llm_fallback:
-                        try:
-                            strain_info = self._build_strain_info(result_strains)
-                            async for chunk in self._iter_safe_stream_chunks(
-                                db_svc.streamlined_analyzer.astream_response_only(
-                                    query=query, strains=strain_info, language=analysis.detected_language
-                                ),
-                                analysis.detected_language,
-                            ):
-                                yield {"type": "response_chunk", "text": chunk}
-                                full_response += chunk
-                        except Exception:
-                            full_response = self._sanitize_user_visible_text(
-                                deterministic_response,
-                                analysis.detected_language,
-                            )
-                            yield {"type": "response_chunk", "text": full_response}
-                    else:
-                        full_response = self._sanitize_user_visible_text(
-                            deterministic_response,
-                            analysis.detected_language,
-                        )
-                        yield {"type": "response_chunk", "text": full_response}
-
-                    yield {"type": "done"}
-
-                    # Update session with actual response text
-                    if session.conversation_history and full_response:
-                        session.conversation_history[-1]['response'] = full_response
-                        await self.session_manager.asave_session_with_backup(session)
-                    return
-
-                # Specific strain(s) branch
-                if analysis.specific_strain_names:
-                    requested_count = len(analysis.specific_strain_names)
-
-                    def _find_specific():
-                        from sqlalchemy import or_
-                        conditions = [StrainModel.name.ilike(n) for n in analysis.specific_strain_names]
-                        found = db_svc.repository.db.query(StrainModel).filter(
-                            or_(*conditions),
-                            StrainModel.active == True
-                        ).all()
-                        if found:
-                            found_lower = {s.name.lower() for s in found}
-                            missing = [n for n in analysis.specific_strain_names if n.lower() not in found_lower]
-                            return found, missing
-                        return [], analysis.specific_strain_names
-
-                    exact_matches, missing_names = await run_db(_find_specific)
-
-                    if missing_names:
-                        all_strains = await run_db(
-                            lambda: db_svc.repository.db.query(StrainModel).filter(StrainModel.active == True).all()
-                        )
-                        exact_ids = {s.id for s in exact_matches}
-                        pool = [s for s in all_strains if s.id not in exact_ids]
-                        if pool:
-                            search_text = ", ".join(missing_names)
-                            query_emb = await db_svc.vector_search.llm.agenerate_embedding(search_text)
-                            vector_matches = await run_db(
-                                db_svc.vector_search._search_with_embedding,
-                                query_emb, pool, analysis.detected_language, len(missing_names)
-                            )
-                            result_strains = exact_matches + vector_matches
-                        else:
-                            result_strains = exact_matches
-                    else:
-                        result_strains = exact_matches
-
-                    # Save session before streaming
-                    analysis.natural_response = "..."
-                    db_svc._update_session_streamlined(session, query, analysis, result_strains)
-                    await self.session_manager.asave_session_with_backup(session)
-
-                    # Metadata (empty response — text comes via response_chunk)
-                    response = await run_db(
-                        db_svc._build_streamlined_response,
-                        analysis, result_strains, session,
-                        {"is_search_query": True, "specific_strain_query": True, "strain_names": analysis.specific_strain_names}
-                    )
-                    metadata_dict = _json.loads(response.model_dump_json())
-                    metadata_dict["response"] = ""
-                    yield {"type": "metadata", "data": metadata_dict}
-
-                    # Stream response from actual DB data
-                    full_response = ""
-                    if result_strains:
-                        strain_info = self._build_strain_info(result_strains)
-                        async for chunk in self._iter_safe_stream_chunks(
-                            db_svc.streamlined_analyzer.astream_response_only(
-                                query=query, strains=strain_info, language=analysis.detected_language
-                            ),
-                            analysis.detected_language,
-                        ):
-                            yield {"type": "response_chunk", "text": chunk}
-                            full_response += chunk
-
-                    yield {"type": "done"}
-
-                    # Update session with actual response text
-                    if session.conversation_history and full_response:
-                        session.conversation_history[-1]['response'] = full_response
-                        await self.session_manager.asave_session_with_backup(session)
-                    return
-
-                # Main search path
-                def _db_filter_phase():
-                    filter_params = {'is_search_query': True}
-                    if analysis.detected_category:
-                        filter_params['category'] = analysis.detected_category
-                    if analysis.thc_level == "low":
-                        filter_params['max_thc'] = 10
-                    elif analysis.thc_level == "medium":
-                        filter_params['min_thc'] = 10; filter_params['max_thc'] = 20
-                    elif analysis.thc_level == "high":
-                        filter_params['min_thc'] = 20
-                    if analysis.cbd_level == "low":
-                        filter_params['max_cbd'] = 3
-                    elif analysis.cbd_level == "medium":
-                        filter_params['min_cbd'] = 3; filter_params['max_cbd'] = 10
-                    elif analysis.cbd_level == "high":
-                        filter_params['min_cbd'] = 7
-                    filter_chain = db_svc.filter_factory.create_from_params(filter_params)
-                    base_query = db_svc.repository.db.query(StrainModel)
-                    filtered_query = filter_chain.apply(base_query)
-                    candidates = filtered_query.all()
-                    if candidates and (analysis.required_flavors or analysis.required_effects or
-                                      analysis.required_helps_with or analysis.exclude_negatives or
-                                      analysis.excluded_feelings or analysis.excluded_flavors or
-                                      analysis.required_terpenes):
-                        original_count = len(candidates)
-                        candidates = db_svc._apply_attribute_filters(candidates, analysis, filter_params)
-                        if not candidates:
-                            candidates = filtered_query.all()
-                            filter_params['attribute_fallback'] = True
-                    return candidates, filter_params
-
-                candidates, filter_params = await run_db(_db_filter_phase)
-
-                fallback_used = False
-                if not candidates:
-                    fallback_used = True
-                    def _fallback():
-                        if analysis.thc_level or analysis.cbd_level:
-                            fb_params = {}
-                            if analysis.detected_category:
-                                fb_params['category'] = analysis.detected_category
-                            fb_chain = db_svc.filter_factory.create_from_params(fb_params)
-                            fb = fb_chain.apply(db_svc.repository.db.query(StrainModel)).all()
-                            if fb:
-                                return fb
-                        return db_svc.repository.db.query(StrainModel).filter(StrainModel.active == True).all()
-                    candidates = await run_db(_fallback)
-
-                # Vector search (embedding cached via CachedEmbeddingProvider)
-                if candidates:
-                    try:
-                        query_embedding = await db_svc.vector_search.llm.agenerate_embedding(query)
-                        result_strains = await run_db(
-                            db_svc.vector_search._search_with_embedding,
-                            query_embedding, candidates, analysis.detected_language, 5
-                        )
-                        # Defensive post-filter against excluded_feelings/excluded_flavors.
-                        result_strains = await db_svc._apply_soft_exclude_post_filter(
-                            result_strains, candidates, analysis,
-                            run_db, db_svc, query_embedding,
-                        )
-                    except Exception as e:
-                        logger.error(f"Streaming vector search failed: {e}", exc_info=True)
-                        result_strains = candidates[:5]
-                else:
-                    result_strains = []
-
-                # Preserve LLM natural_response for empty-results fallback,
-                # then replace with placeholder so _update_session_streamlined
-                # doesn't save "..." — session history is updated AFTER streaming.
-                original_natural_response = analysis.natural_response
-                analysis.natural_response = "..."
-
-                if fallback_used and result_strains:
-                    if analysis.detected_language == 'es':
-                        fallback_notice = "ℹ️ No encontré coincidencias exactas. Aquí están las opciones más cercanas:\n\n"
-                    else:
-                        fallback_notice = "ℹ️ No exact matches found. Here are the closest options:\n\n"
-                else:
-                    fallback_notice = ""
-
-                # Save session now (provides session_id for metadata), history entry
-                # will be updated with real response text after streaming completes.
-                db_svc._update_session_streamlined(session, query, analysis, result_strains)
-                await self.session_manager.asave_session_with_backup(session)
-
-                metadata_response = await run_db(
-                    db_svc._build_streamlined_response,
-                    analysis, result_strains, session, filter_params
-                )
-
-                # Yield metadata (strains, filters, session_id).
-                # response field is intentionally empty — real text comes via response_chunks.
-                metadata_dict = _json.loads(metadata_response.model_dump_json())
-                metadata_dict["response"] = ""
-                yield {"type": "metadata", "data": metadata_dict}
-
-                # Stream the natural language response and accumulate for session history.
-                full_response = ""
-                if result_strains:
-                    strain_info = self._build_strain_info(result_strains)
-                    if fallback_notice:
-                        yield {"type": "response_chunk", "text": fallback_notice}
-                        full_response += fallback_notice
-                    async for chunk in self._iter_safe_stream_chunks(
-                        db_svc.streamlined_analyzer.astream_response_only(
-                            query=query, strains=strain_info, language=detected_language
-                        ),
-                        detected_language,
-                    ):
-                        yield {"type": "response_chunk", "text": chunk}
-                        full_response += chunk
-                else:
-                    # No strains found even after fallback — use LLM's natural_response directly.
-                    if original_natural_response and original_natural_response != "...":
-                        full_response = self._sanitize_user_visible_text(
-                            original_natural_response,
-                            detected_language,
-                        )
-                        yield {"type": "response_chunk", "text": full_response}
-
-                yield {"type": "done"}
-
-                # Update session history with the real streamed response.
-                if session.conversation_history and full_response:
-                    session.conversation_history[-1]['response'] = full_response
-                    await self.session_manager.asave_session_with_backup(session)
-
+                await asyncio.shield(run_db(close))
             finally:
-                if db_ref[0]:
-                    await loop.run_in_executor(db_executor, db_ref[0].close)
-                db_executor.shutdown(wait=False)
+                executor.shutdown(wait=False)
+
+    async def _query_events(self, query, session_id, language, request_id, *, streaming):
+        start = time.monotonic()
+        attempt = uuid.uuid4().hex
+        mode = "stream" if streaming else "blocking"
+        status = "interrupted"
+        fingerprint = hashlib.sha256(json.dumps([query, language]).encode()).hexdigest()
+        query = allowed_query(query)
+        sid = session_id or str(uuid.uuid4())
+        manager = self.session_manager
+        try:
+            async with manager.async_session_lock(sid) as lock:
+                PIPELINE_DURATION.labels("lock").observe(time.monotonic() - start)
+                replay = request_id and await manager.aget_completed(sid, request_id, fingerprint)
+                if replay:
+                    response = ChatResponse.model_validate(replay)
+                    status = "replayed"
+                    send_metadata = True
+                else:
+                    session = await manager.aget_or_restore_session(sid)
+                    async with self._db_worker() as (service, run_db):
+                        try:
+                            turn = await service._prepare_turn(query, language, session, run_db)
+                        except SQLAlchemyError as exc:
+                            # Exact lookup or reloading the session can fail before analysis.
+                            lang = session.preferred_language or self._determine_language(language, session)
+                            turn = self._search_unavailable(
+                                QueryAnalysis(natural_response="", detected_language=lang, confidence=0), exc
+                            )
+                            turn.filters["reason"] = "catalog_unavailable"
+                        response = await run_db(
+                            service._build_streamlined_response,
+                            turn.analysis, turn.cards, session, turn.filters,
+                        )
+                    # No open DB transaction while the browser reads the answer.
+                    if turn.cards and turn.analysis.exclude_negatives and _enabled("CARD_SUMMARIES"):
+                        # A missing side-effect tag is not evidence that the effect
+                        # cannot occur. Explain that limit without a generated promise.
+                        turn.generate = False
+                        response.filters_applied["side_effect_summary"] = True
+                        notice = (
+                            "He filtrado las fichas que mencionan los efectos adversos que quieres evitar. "
+                            "Los datos pueden estar incompletos y cada persona puede reaccionar de forma distinta."
+                            if response.language == "es" else
+                            "I filtered out entries that list the side effects you want to avoid. "
+                            "Reports can be incomplete, and individual reactions vary."
+                        )
+                        cards = response.recommended_strains
+                        if not turn.filters.get("specific_strain_query"):
+                            cards = cards[:2]
+                        response.response = notice + "\n\n" + self._card_summary(cards, response.language)
+                    send_metadata = not streaming or not turn.analysis.is_search_query
+                    if not send_metadata:
+                        payload = response.model_dump(mode="json")
+                        payload["response"] = ""
+                        if turn.cards:
+                            PIPELINE_DURATION.labels("first_cards").observe(time.monotonic() - start)
+                        yield {"type": "metadata", "data": payload}
+
+                    if turn.generate:
+                        chunks = []
+                        async for text in service._generate(query, response, streaming):
+                            if not chunks and streaming:
+                                PIPELINE_DURATION.labels("first_text").observe(time.monotonic() - start)
+                            chunks.append(text)
+                            if streaming:
+                                yield {"type": "response_chunk", "text": text}
+                        response.response = "".join(chunks)
+                    elif not send_metadata:
+                        PIPELINE_DURATION.labels("first_text").observe(time.monotonic() - start)
+                        yield {"type": "response_chunk", "text": response.response}
+
+                    if turn.filters.get("outcome") == "name_unresolved":
+                        session.awaiting_strain_name = True
+                        session.last_search_context = None
+                    elif turn.cards:
+                        session.awaiting_strain_name = False
+                    turn.analysis.natural_response = response.response
+                    service._update_session_streamlined(session, query, turn.analysis, turn.cards)
+                    await manager.asave_session_with_backup(
+                        session, lock=lock, request_id=request_id, fingerprint=fingerprint,
+                        response=response.model_dump(mode="json") if request_id else None,
+                    )
+                    status = ("analysis_unavailable" if response.is_fallback
+                              else response.warnings[0] if response.warnings
+                              else turn.filters.get("outcome", "completed"))
+
+            # A client is free to stop consuming immediately on done.
+            if send_metadata:
+                PIPELINE_DURATION.labels("first_text").observe(time.monotonic() - start)
+                yield {"type": "metadata", "data": response.model_dump(mode="json")}
+            done = {"type": "done"}
+            if response.warnings:
+                done["warnings"] = response.warnings
+            yield done
+        except Exception:
+            status = "error"
+            raise
+        finally:
+            CHAT_ATTEMPTS.labels(mode, status).inc()
+            PIPELINE_DURATION.labels("total").observe(time.monotonic() - start)
+            logger.info("Chat attempt=%s mode=%s status=%s", attempt, mode, status)
+
+    async def _generate(self, query: str, response: ChatResponse, streaming: bool):
+        lang = response.language
+        cards = response.recommended_strains
+        data = self._build_strain_info(cards)
+        if not _enabled("RESPONSE_ENABLED"):
+            response.warnings = ["generation_disabled"]
+            yield self._card_summary(cards, lang)
+            return
+        emitted = False
+        try:
+            if streaming:
+                source = self.streamlined_analyzer.astream_response_only(query, data, lang)
+                async with aclosing(source):
+                    async for piece in self._iter_safe_stream_chunks(source, lang, reject_unsafe=True):
+                        if piece and (emitted or piece.strip()):
+                            emitted = True
+                            yield piece
+            else:
+                text = await self.streamlined_analyzer.agenerate_response_only(query, data, lang)
+                if text and check_output_leakage(text):
+                    record_output_leakage()
+                    raise _RejectedOutput()
+                if text and unsafe_claim(text):
+                    raise _RejectedOutput()
+                if text:
+                    emitted = True
+                    yield text
+            if not emitted:
+                raise ValueError("Missing or rejected generated text")
+        except Exception as exc:
+            rejected = isinstance(exc, _RejectedOutput)
+            logger.warning("Generation fallback (%s)", "rejected" if rejected else failure_reason(exc))
+            response.warnings = ["output_rejected" if rejected else "generation_unavailable"]
+            if emitted:
+                yield ("\n\nLa respuesta se interrumpió." if lang == "es"
+                       else "\n\nThe response was interrupted.")
+            else:
+                yield self._card_summary(cards, lang)
+
+    @staticmethod
+    def _card_summary(cards, language):
+        lines = []
+        for card in cards:
+            values = [card.category] if card.category else []
+            for field in ("thc", "cbd", "cbg"):
+                value = getattr(card, field)
+                if value is not None:
+                    values.append(f"{field.upper()} {value}%")
+            for key, en, es in (("feelings", "reported effects", "efectos descritos"),
+                                ("flavors", "flavors", "sabores"),
+                                ("negatives", "possible side effects", "posibles efectos adversos")):
+                tags = [item.name for item in getattr(card, key)[:3]]
+                if tags:
+                    values.append((es if language == "es" else en) + " " + ", ".join(tags))
+            lines.append(" · ".join([card.name, *values]))
+        return "\n\n".join(lines)
+
+    async def _prepare_turn(self, query, language, session, run_db):
+        switch = self._language_switch(query) if _enabled("LANGUAGE_FOLLOWUP") else None
+        if switch:
+            session.preferred_language = switch
+        lang = self._determine_language(session.preferred_language or language, session)
+        quick = self._try_quick_response(query, lang)
+        if quick:
+            analysis = QueryAnalysis(
+                is_search_query=False, is_off_topic=not query, detected_language=lang,
+                natural_response=quick["response"], suggested_follow_ups=quick["follow_ups"],
+                confidence=.95,
+            )
+            return _Turn(analysis, [], {"reason": quick.get("reason", "quick_pre_filter")})
+
+        # A first turn consisting of one complete, unambiguous catalog name.
+        if ((not session.conversation_history or session.awaiting_strain_name) and _enabled("EXACT_NAME_LOOKUP")
+                and len(query.split()) <= 6 and query.lower() not in {"indica", "sativa", "hybrid"}):
+            cards = await run_db(self._named_cards, [query.strip()])
+            if cards:
+                analysis = QueryAnalysis(
+                    natural_response="", specific_strain_names=[cards[0].name],
+                    detected_language=lang, confidence=1,
+                )
+                return _Turn(analysis, cards, {"specific_strain_query": True, "reason": "exact",
+                                             "strain_names": analysis.specific_strain_names})
+
+        previous = [] if session.awaiting_strain_name else await run_db(self._get_session_strains, session)
+        if switch:
+            analysis = QueryAnalysis(
+                natural_response=("Seguimos en español." if lang == "es" else "Let’s continue in English."),
+                detected_language=lang, is_search_query=bool(previous),
+                is_follow_up=bool(previous), confidence=1,
+            )
+            return _Turn(analysis, previous, {"reason": "language_switch", "is_follow_up": bool(previous)})
+
+        context = self._build_session_context(session)
+        context["recommended_strains"] = [
+            f"{s.name} ({s.category}, THC: {s.thc}%)" if s.thc is not None else s.name
+            for s in previous[:5]
+        ]
+        if not _enabled("ANALYSIS_ENABLED"):
+            return _Turn(QueryAnalysis.unavailable(lang, "disabled"), [], {})
+        with PIPELINE_DURATION.labels("analysis").time():
+            try:
+                analysis = await self.streamlined_analyzer.aanalyze_query(
+                    user_query=query, session_context=context, explicit_language=lang,
+                )
+            except Exception as exc:
+                analysis = QueryAnalysis.unavailable(lang, failure_reason(exc))
+        # An explicit subset of the previous list must not become a fresh
+        # catalog search just because none of the cards match the category.
+        if (previous and analysis.detected_category and not analysis.failure_reason
+                and not analysis.is_off_topic and not analysis.specific_strain_names
+                and not self._introduces_new_search_criteria(analysis)
+                and re.search(
+                    r"\b(?:from (?:that|this|the previous) list|of (?:those|these)|"
+                    r"de (?:esa|esta|la anterior) lista|de (?:esas|estas|las anteriores))\b",
+                    query, re.IGNORECASE,
+                )):
+            analysis.is_search_query = analysis.is_follow_up = True
+            analysis.follow_up_intent = FollowUpIntent(
+                action="filter", field="category", filter_value=analysis.detected_category
+            )
+        if analysis.is_off_topic:
+            analysis.is_search_query = False
+        else:
+            self._reclassify_if_strain_mentioned(analysis, query, previous)
+        self._apply_off_topic_override(analysis, lang)
+        self._apply_non_search_security_override(query, analysis, lang)
+        if not analysis.is_search_query:
+            reason = "off_topic" if analysis.is_off_topic else "greeting_or_general_question"
+            return _Turn(analysis, [], {"reason": reason})
+
+        if session.awaiting_strain_name and analysis.is_follow_up and not analysis.specific_strain_names:
+            return self._ask_for_name(analysis, {})
+        if (not analysis.is_follow_up and session.last_search_context
+                and self._should_inherit_search_context(query, analysis)):
+            self._inherit_search_context_into(analysis, session.last_search_context)
+
+        try:
+            if analysis.is_follow_up and previous:
+                follow_up = await run_db(self._follow_up, query, analysis, previous)
+                if follow_up:
+                    return follow_up
+
+            if analysis.specific_strain_names:
+                return await run_db(self._specific_turn, query, analysis)
+
+            return await self._ranked_turn(query, analysis, run_db)
+        except Exception as exc:
+            return self._search_unavailable(analysis, exc)
+
+    @staticmethod
+    def _search_unavailable(analysis, exc):
+        logger.warning("Catalog search unavailable (%s)", type(exc).__name__)
+        analysis.natural_response = (
+            "No puedo consultar el catálogo ahora. Inténtalo más tarde."
+            if analysis.detected_language == "es" else
+            "I can’t check the catalog right now. Please try again later."
+        )
+        return _Turn(analysis, [], {"outcome": "search_unavailable"})
+
+    @staticmethod
+    def _language_switch(query):
+        text = query.casefold().strip(" .¿?!¡,")
+        text = re.sub(r"^(?:please |por favor )?(?:answer|respond|reply|contesta|responde) ", "", text)
+        text = re.sub(r" (?:from here on|from now on|a partir de ahora)$", "", text)
+        if text in {"en inglés", "en ingles", "english", "in english", "in english please",
+                    "in english, please", "english please", "en inglés por favor"}:
+            return "en"
+        if text in {"en español", "en espanol", "español", "in spanish", "in spanish please",
+                    "in spanish, please", "spanish please", "en español por favor", "en español, por favor"}:
+            return "es"
+        return None
+
+    def _named_cards(self, names):
+        from sqlalchemy import func
+
+        # Literal equality, including digits and punctuation. Never use ILIKE patterns here.
+        keys = list(dict.fromkeys(n.strip().lower() for n in names if n.strip()))
+        if not keys or len(keys) > 5:
+            return []
+        rows = self.repository.db.query(StrainModel.id, StrainModel.name).filter(
+            StrainModel.active.is_(True), func.lower(StrainModel.name).in_(keys)
+        ).all()
+        lookup = {row.name.lower(): row.id for row in rows}
+        if len(rows) != len(lookup) or set(lookup) != set(keys):
+            return []
+        return self.vector_search.load_cards([lookup[key] for key in keys])
+
+    @staticmethod
+    def _ask_for_name(analysis, filters):
+        filters["outcome"] = "name_unresolved"
+        analysis.natural_response = (
+            "No encontré una coincidencia exacta con esos requisitos. ¿Puedes confirmar el nombre y el número?"
+            if analysis.detected_language == "es" else
+            "I couldn’t find an exact match for those criteria. Can you confirm the name and number?"
+        )
+        return _Turn(analysis, [], filters)
+
+    def _specific_turn(self, query, analysis):
+        names = analysis.specific_strain_names
+        filters = {"specific_strain_query": True, "strain_names": names}
+        # Never substitute a different numbered variant or a partial comparison.
+        requested = re.findall(r"\d+", query)
+        detected = re.findall(r"\d+", " ".join(names))
+        if requested and not (analysis.thc_level or analysis.cbd_level) and requested != detected:
+            return self._ask_for_name(analysis, filters)
+        cards = self._named_cards(names)
+        if len(cards) != len(names) or any(self._excluded(c, analysis) for c in cards):
+            return self._ask_for_name(analysis, filters)
+        return _Turn(analysis, cards, filters, generate=not _enabled("CARD_SUMMARIES"))
+
+    def _follow_up(self, query, analysis, previous):
+        similar = ("similar", "like this", "like these", "more like", "same kind", "alike")
+        if self._introduces_new_search_criteria(analysis) or (
+            len(previous) <= 1 and any(k in query.lower() for k in similar)
+        ):
+            analysis.is_follow_up = False
+            return None
+
+        names = analysis.specific_strain_names
+        if names:
+            resolved = self._resolve_strains_in_session(names, previous)
+            if len(resolved) != len(names):
+                analysis.is_follow_up = False
+                analysis.follow_up_intent = None
+                return None
+            previous = resolved
+
+        intent = analysis.follow_up_intent or detect_follow_up_intent_keywords(query)
+        if intent.field:
+            intent.field = intent.field.lower()
+        if names and len(names) > 1 and intent.action not in ("sort", "compare"):
+            return _Turn(analysis, previous, {
+                "is_follow_up": True, "specific_strain_query": True, "strain_names": names,
+            }, generate=not _enabled("CARD_SUMMARIES"))
+        descriptive = intent.action == "describe"
+        if descriptive and not names:
+            idx = self._find_mentioned_strain(query, previous)
+            if idx is not None:
+                intent = FollowUpIntent(action="select", strain_indices=[idx])
+        precise = (intent.action == "filter" and intent.field == "category"
+                   or (intent.action == "select" and not descriptive)
+                   or (intent.action in ("sort", "compare") and intent.field in {"thc", "cbd", "cbg"}))
+        cards, text = self.follow_up_executor.execute(intent, previous, analysis.detected_language)
+        analysis.natural_response = text
+        filters = {"is_follow_up": True, "deterministic_executor": precise}
+        if names:
+            filters["strain_names"] = names
+        return _Turn(analysis, cards, filters, generate=bool(cards) and not precise)
+
+    def _candidates(self, analysis, filters, query_text=""):
+        if analysis.detected_category:
+            filters["category"] = analysis.detected_category
+        for field, low, high in (("thc", 10, 20), ("cbd", 3, 7)):
+            level = getattr(analysis, field + "_level")
+            if level in ("low", "medium"):
+                filters["max_" + field] = low if level == "low" else high
+            if level in ("medium", "high"):
+                filters["min_" + field] = low if level == "medium" else high
+        query = self.filter_factory.create_from_params(filters).apply(
+            self.repository.db.query(StrainModel)
+        )
+        fast = _enabled("SQL_RANKING_ENABLED")
+        if fast:
+            query = query.with_entities(StrainModel.id)
+        if self._introduces_new_search_criteria(analysis):
+            candidates = self._apply_attribute_filters(query.all(), analysis, filters)
+            if not candidates or not fast:
+                return candidates
+            query = query.filter(StrainModel.id.in_([s.id for s in candidates]))
+            if _enabled("ATTRIBUTE_RANKING_ENABLED") and _requests_combination(query_text):
+                query = self.vector_search.prefer_tag_coverage(query, filters)
+        return query if fast else query.all()
+
+    async def _ranked_turn(self, query, analysis, run_db):
+        filters = {}
+        with PIPELINE_DURATION.labels("filter_sql").time():
+            candidates = await run_db(self._candidates, analysis, filters, query)
+        cards = []
+        if candidates:
+            with PIPELINE_DURATION.labels("embedding").time():
+                vector = await self.vector_search.llm.agenerate_embedding(query)
+            cards = await run_db(self.vector_search._search_with_embedding, vector, candidates,
+                                 analysis.detected_language, 5)
+            cards = await self._apply_soft_exclude_post_filter(
+                cards, candidates, analysis, run_db, self, vector,
+            )
+        if not cards:
+            filters["outcome"] = "no_matches"
+            analysis.natural_response = (
+                "No encontré coincidencias. ¿Qué requisito prefieres cambiar?"
+                if analysis.detected_language == "es" else
+                "I found no matches. Which requirement would you like to change?"
+            )
+        return _Turn(analysis, cards, filters, generate=bool(cards))
 
     # ---- Helper methods used by async pipeline ----
 
@@ -1219,6 +835,12 @@ class SmartRAGService:
         Returns a response dict if matched, None otherwise (falls through to LLM).
         Only matches clear, unambiguous non-search patterns.
         """
+        if not query:
+            return {"response": self._security_fallback(language),
+                    "follow_ups": self._security_follow_ups(language), "reason": "security"}
+        message = commerce_response(query, language)
+        if message:
+            return {"response": message, "follow_ups": [], "reason": "commerce"}
         q = query.lower().strip().rstrip("!?.,:;")
 
         # Check greetings
@@ -1260,7 +882,14 @@ class SmartRAGService:
         return None
 
     @staticmethod
-    def _violates_excludes(strain, excluded_feelings, excluded_flavors) -> bool:
+    def _excluded(card, analysis):
+        return SmartRAGService._violates_excludes(
+            card, analysis.excluded_feelings, analysis.excluded_flavors,
+            getattr(analysis, "exclude_negatives", None),
+        )
+
+    @staticmethod
+    def _violates_excludes(strain, excluded_feelings, excluded_flavors, negatives=None) -> bool:
         """Return True if `strain` carries any excluded feeling/flavor.
 
         Case-insensitive substring match (`'sleepy'` matches `'Sleepy'`) over all
@@ -1271,7 +900,9 @@ class SmartRAGService:
         Empty or missing names on either side are skipped so they cannot trigger
         a false positive via empty-string-substring semantics.
         """
-        feelings_lower = [s.strip().lower() for s in (excluded_feelings or []) if s and s.strip()]
+        # A side effect can be classified as an unwanted feeling, and legacy
+        # records can have it on either relation. Never inspect helps_with here.
+        terms = _excluded_effect_terms([*(excluded_feelings or []), *(negatives or [])])
         flavors_lower = [s.strip().lower() for s in (excluded_flavors or []) if s and s.strip()]
 
         def _matches_any(taxonomy_item, exclude_terms_lower) -> bool:
@@ -1286,9 +917,9 @@ class SmartRAGService:
                     return True
             return False
 
-        if feelings_lower:
-            for f in (strain.feelings or []):
-                if _matches_any(f, feelings_lower):
+        if terms:
+            for relation in ("feelings", "negatives"):
+                if any(_matches_any(tag, terms) for tag in (getattr(strain, relation, None) or [])):
                     return True
         if flavors_lower:
             for f in (strain.flavors or []):
@@ -1318,13 +949,14 @@ class SmartRAGService:
         falling back to category/THC/CBD-only). In that case vector search may surface
         items the user explicitly negated.
         """
-        if not analysis.excluded_feelings and not analysis.excluded_flavors:
+        if not (analysis.excluded_feelings or analysis.excluded_flavors
+                or getattr(analysis, "exclude_negatives", None)):
             return result_strains
 
         original_count = len(result_strains)
         cleaned = [
             s for s in result_strains
-            if not self._violates_excludes(s, analysis.excluded_feelings, analysis.excluded_flavors)
+            if not self._excluded(s, analysis)
         ]
         dropped = original_count - len(cleaned)
         if dropped:
@@ -1340,7 +972,7 @@ class SmartRAGService:
                 query_embedding, candidates, analysis.detected_language, wider_pool_size,
             )
         except Exception as e:
-            logger.warning(f"Soft post-filter wider fetch failed: {e}")
+            logger.warning("Wider fetch failed (%s)", type(e).__name__)
             return cleaned
 
         seen_ids = {s.id for s in cleaned}
@@ -1349,7 +981,7 @@ class SmartRAGService:
                 break
             if s.id in seen_ids:
                 continue
-            if self._violates_excludes(s, analysis.excluded_feelings, analysis.excluded_flavors):
+            if self._excluded(s, analysis):
                 continue
             cleaned.append(s)
             seen_ids.add(s.id)
@@ -1384,18 +1016,28 @@ class SmartRAGService:
         if not user_inputs:
             return []
 
+        # SQL checks both language columns. Prefer known bilingual aliases over
+        # a weak trigram guess against only the current locale.
+        aliases = {
+            "helps_with": {"dormir": "Insomnia", "sueño": "Insomnia", "sleep": "Insomnia",
+                           "dolor crónico": "Pain", "chronic pain": "Pain"},
+            "feelings": _FEELING_ALIASES,
+            "negatives": _NEGATIVE_ALIASES,
+            "flavors": {"cítrico": "citrus", "terrosa": "earthy"},
+        }.get(taxonomy_field, {})
+        user_inputs = [aliases.get(value.strip().lower(), value) for value in user_inputs]
+
         if not self.fuzzy_matcher:
             # Fallback: return inputs as-is (ILIKE will be used)
             logger.debug(f"FuzzyMatcher not available - using inputs as-is for {taxonomy_field}")
             return user_inputs
 
-        # Get taxonomy cache to get all possible DB values
-        taxonomy_system = get_taxonomy_system()
-        if not taxonomy_system:
-            return user_inputs
-
-        taxonomy = taxonomy_system.cache.get_taxonomy(language)
-        db_candidates = taxonomy.get(taxonomy_field, [])
+        taxonomy = self.taxonomy_cache.get_taxonomy(language)
+        other_language = "es" if language == "en" else "en"
+        other = self.taxonomy_cache.get_taxonomy(other_language)
+        db_candidates = list(dict.fromkeys(
+            taxonomy.get(taxonomy_field, []) + other.get(taxonomy_field, [])
+        ))
 
         if not db_candidates:
             logger.warning(f"No DB candidates for {taxonomy_field}")
@@ -1403,7 +1045,11 @@ class SmartRAGService:
 
         # Use fuzzy matcher to resolve each user input
         resolved = []
+        exact = {value.casefold(): value for value in db_candidates}
         for user_input in user_inputs:
+            if user_input.casefold() in exact:
+                resolved.append(exact[user_input.casefold()])
+                continue
             matches = self.fuzzy_matcher.match(
                 user_input=user_input,
                 candidates=db_candidates,
@@ -1414,14 +1060,8 @@ class SmartRAGService:
                 # Take top match
                 best_match = matches[0]
                 resolved.append(best_match.matched_value)
-                logger.debug(
-                    f"Fuzzy match: '{user_input}' → '{best_match.matched_value}' "
-                    f"(score: {best_match.score:.2f}, strategy: {best_match.strategy})"
-                )
             else:
-                # No match found - keep original (will try ILIKE fallback)
                 resolved.append(user_input)
-                logger.debug(f"No fuzzy match for '{user_input}' - using original")
 
         return resolved
 
@@ -1458,7 +1098,6 @@ class SmartRAGService:
 
         # Filter by required flavors (trigram fuzzy matching)
         if analysis.required_flavors:
-            logger.info(f"Filtering by flavors (user input): {analysis.required_flavors}")
 
             # Resolve user inputs to DB values using fuzzy matching
             resolved_flavors = self._resolve_to_db_values(
@@ -1466,10 +1105,9 @@ class SmartRAGService:
                 taxonomy_field="flavors",
                 language=language
             )
-            logger.info(f"Resolved flavors (DB values): {resolved_flavors}")
 
             if resolved_flavors:
-                flavor_query = self.repository.db.query(StrainModel).join(
+                flavor_query = self.repository.db.query(StrainModel.id if _enabled("SQL_RANKING_ENABLED") else StrainModel).join(
                     StrainModel.flavors
                 ).filter(
                     StrainModel.id.in_(candidate_ids)
@@ -1496,7 +1134,6 @@ class SmartRAGService:
 
         # Filter by required effects (feelings) - trigram fuzzy matching
         if analysis.required_effects and filtered:
-            logger.info(f"Filtering by effects (user input): {analysis.required_effects}")
 
             # Resolve user inputs to DB values using fuzzy matching
             resolved_effects = self._resolve_to_db_values(
@@ -1504,10 +1141,9 @@ class SmartRAGService:
                 taxonomy_field="feelings",
                 language=language
             )
-            logger.info(f"Resolved effects (DB values): {resolved_effects}")
 
             if resolved_effects:
-                effects_query = self.repository.db.query(StrainModel).join(
+                effects_query = self.repository.db.query(StrainModel.id if _enabled("SQL_RANKING_ENABLED") else StrainModel).join(
                     StrainModel.feelings
                 ).filter(
                     StrainModel.id.in_(candidate_ids)
@@ -1531,7 +1167,6 @@ class SmartRAGService:
 
         # Filter by medical uses (helps_with) - trigram fuzzy matching
         if analysis.required_helps_with and filtered:
-            logger.info(f"Filtering by helps_with (user input): {analysis.required_helps_with}")
 
             # Resolve user inputs to DB values using fuzzy matching
             resolved_helps = self._resolve_to_db_values(
@@ -1539,10 +1174,9 @@ class SmartRAGService:
                 taxonomy_field="helps_with",
                 language=language
             )
-            logger.info(f"Resolved helps_with (DB values): {resolved_helps}")
 
             if resolved_helps:
-                helps_query = self.repository.db.query(StrainModel).join(
+                helps_query = self.repository.db.query(StrainModel.id if _enabled("SQL_RANKING_ENABLED") else StrainModel).join(
                     StrainModel.helps_with
                 ).filter(
                     StrainModel.id.in_(candidate_ids)
@@ -1564,88 +1198,46 @@ class SmartRAGService:
                     filter_params['helps_with'] = resolved_helps
                     logger.info(f"After helps_with filter: {len(filtered)} strains")
 
-        # Exclude strains with unwanted side effects - trigram fuzzy matching
-        if analysis.exclude_negatives and filtered:
-            logger.info(f"Excluding negatives (user input): {analysis.exclude_negatives}")
+        # Check both relations before limiting the vector search. Otherwise a
+        # misclassified negative can occupy every slot in the top-up pool.
+        if filtered and (analysis.exclude_negatives or analysis.excluded_feelings):
+            from sqlalchemy import or_
 
-            # Resolve user inputs to DB values using fuzzy matching
-            resolved_negatives = self._resolve_to_db_values(
-                user_inputs=analysis.exclude_negatives,
-                taxonomy_field="negatives",
-                language=language
-            )
-            logger.info(f"Resolved negatives (DB values): {resolved_negatives}")
+            excluded = set()
+            for key, taxonomy in (("exclude_negatives", "negatives"), ("excluded_feelings", "feelings")):
+                raw = [v.strip() for v in (getattr(analysis, key) or []) if v.strip()]
+                if not raw:
+                    continue
+                resolved = self._resolve_to_db_values(raw, taxonomy, language)
+                filter_params[key] = resolved
+                excluded.update(_excluded_effect_terms([*raw, *resolved]))
 
-            if resolved_negatives:
-                # Get strain IDs that have any of the excluded negatives
-                negatives_query = self.repository.db.query(StrainModel.id).join(
-                    StrainModel.negatives
-                ).filter(
-                    StrainModel.id.in_(candidate_ids)
-                )
-
-                negative_conditions = []
-                for negative in resolved_negatives:
-                    negative_conditions.append(
-                        (Negative.name_en.ilike(f"%{negative.lower()}%")) |
-                        (Negative.name_es.ilike(f"%{negative.lower()}%")) |
-                        (Negative.name.ilike(f"%{negative.lower()}%"))
+            if excluded:
+                def rejected_ids(relation, model):
+                    matches = [
+                        col.icontains(term, autoescape=True)
+                        for term in sorted(excluded)
+                        for col in (model.name_en, model.name_es, model.name)
+                    ]
+                    return self.repository.db.query(StrainModel.id).join(relation).filter(
+                        StrainModel.active.is_(True), or_(*matches)
                     )
 
-                if negative_conditions:
-                    from sqlalchemy import or_
-                    negatives_query = negatives_query.filter(or_(*negative_conditions))
-                    exclude_ids = [row[0] for row in negatives_query.distinct().all()]
-
-                    # Filter out strains with excluded negatives
-                    filtered = [s for s in filtered if s.id not in exclude_ids]
-                    candidate_ids = [s.id for s in filtered]
-                    filter_params['exclude_negatives'] = resolved_negatives
-                    logger.info(f"After excluding negatives: {len(filtered)} strains")
-
-        # Exclude strains whose feelings (positive effects) the user explicitly negated
-        # ("relaxing but not sleepy" -> excluded_feelings=[Sleepy]).
-        if analysis.excluded_feelings and filtered:
-            logger.info(f"Excluding feelings (user input): {analysis.excluded_feelings}")
-            resolved_excluded_feelings = self._resolve_to_db_values(
-                user_inputs=analysis.excluded_feelings,
-                taxonomy_field="feelings",
-                language=language,
-            )
-            logger.info(f"Resolved excluded feelings (DB values): {resolved_excluded_feelings}")
-
-            if resolved_excluded_feelings:
-                feelings_exclude_query = self.repository.db.query(StrainModel.id).join(
-                    StrainModel.feelings
-                ).filter(
-                    StrainModel.id.in_(candidate_ids)
+                rejected = rejected_ids(StrainModel.negatives, Negative).union(
+                    rejected_ids(StrainModel.feelings, Feeling)
                 )
-                feeling_conditions = []
-                for feeling in resolved_excluded_feelings:
-                    feeling_conditions.append(
-                        (Feeling.name_en.ilike(f"%{feeling.lower()}%")) |
-                        (Feeling.name_es.ilike(f"%{feeling.lower()}%")) |
-                        (Feeling.name.ilike(f"%{feeling.lower()}%"))
-                    )
-                if feeling_conditions:
-                    from sqlalchemy import or_
-                    feelings_exclude_query = feelings_exclude_query.filter(or_(*feeling_conditions))
-                    exclude_ids = [row[0] for row in feelings_exclude_query.distinct().all()]
-                    filtered = [s for s in filtered if s.id not in exclude_ids]
-                    candidate_ids = [s.id for s in filtered]
-                    filter_params['excluded_feelings'] = resolved_excluded_feelings
-                    logger.info(f"After excluding feelings: {len(filtered)} strains")
+                excluded_ids = {row.id for row in rejected}
+                filtered = [s for s in filtered if s.id not in excluded_ids]
+                candidate_ids = [s.id for s in filtered]
 
         # Exclude strains whose flavors the user explicitly negated
         # ("indica but not earthy" -> excluded_flavors=[earthy]).
         if analysis.excluded_flavors and filtered:
-            logger.info(f"Excluding flavors (user input): {analysis.excluded_flavors}")
             resolved_excluded_flavors = self._resolve_to_db_values(
                 user_inputs=analysis.excluded_flavors,
                 taxonomy_field="flavors",
                 language=language,
             )
-            logger.info(f"Resolved excluded flavors (DB values): {resolved_excluded_flavors}")
 
             if resolved_excluded_flavors:
                 flavors_exclude_query = self.repository.db.query(StrainModel.id).join(
@@ -1671,7 +1263,6 @@ class SmartRAGService:
 
         # Filter by terpenes (scientific names) - trigram fuzzy matching
         if analysis.required_terpenes and filtered:
-            logger.info(f"Filtering by terpenes (user input): {analysis.required_terpenes}")
 
             # Resolve user inputs to DB values using fuzzy matching
             resolved_terpenes = self._resolve_to_db_values(
@@ -1679,7 +1270,6 @@ class SmartRAGService:
                 taxonomy_field="terpenes",
                 language=language
             )
-            logger.info(f"Resolved terpenes (DB values): {resolved_terpenes}")
 
             if resolved_terpenes:
                 terpene_conditions = []
@@ -1738,22 +1328,7 @@ class SmartRAGService:
         if not strain_ids:
             return []
 
-        # Fetch strains from database
-        try:
-            strains = self.repository.db.query(StrainModel).filter(
-                StrainModel.id.in_(strain_ids)
-            ).all()
-
-            # Sort strains to match original order
-            strain_dict = {s.id: s for s in strains}
-            ordered_strains = [strain_dict[sid] for sid in strain_ids if sid in strain_dict]
-
-            logger.info(f"Retrieved {len(ordered_strains)} session strains")
-            return ordered_strains
-
-        except Exception as e:
-            logger.error(f"Failed to retrieve session strains: {e}")
-            return []
+        return self.vector_search.load_cards(strain_ids)
 
     @staticmethod
     def _introduces_new_search_criteria(analysis: QueryAnalysis) -> bool:
@@ -1873,8 +1448,8 @@ class SmartRAGService:
                 search_ctx['thc_level'] = analysis.thc_level
             if analysis.cbd_level:
                 search_ctx['cbd_level'] = analysis.cbd_level
-            if search_ctx:
-                session.last_search_context = search_ctx
+            if search_ctx or not analysis.is_follow_up:
+                session.last_search_context = search_ctx or None
 
         # Scrub leaked system prompt fragments before persisting
         response_to_save = self._sanitize_user_visible_text(
@@ -1911,10 +1486,27 @@ class SmartRAGService:
 
         # Build compact strains
         compact_strains = self._build_compact_strains(strains, language=analysis.detected_language)
+        if strains and filters_applied.get("specific_strain_query") and (
+                filters_applied.get("reason") == "exact" or _enabled("CARD_SUMMARIES")):
+            response_text = self._card_summary(compact_strains, analysis.detected_language)
+        if strains and filters_applied.get("reason") == "language_switch":
+            response_text = self._card_summary(compact_strains, analysis.detected_language)
 
         response_filters = dict(filters_applied)
         response_filters.setdefault("is_search_query", analysis.is_search_query)
         response_filters.setdefault("is_off_topic", analysis.is_off_topic)
+
+        if analysis.failure_reason:
+            source = "fallback"
+            response_filters["reason"] = "analysis_unavailable"
+        elif response_filters.get("reason") in (
+            "quick_pre_filter", "commerce", "security", "exact", "language_switch", "catalog_unavailable"
+        ):
+            source = "local"
+        else:
+            source = "cache" if analysis.cache_hit else "provider"
+        response_filters["analysis_source"] = source
+        ANALYSIS_RESULTS.labels(source, analysis.failure_reason or "ok").inc()
 
         # Quick actions
         quick_actions = analysis.suggested_follow_ups or self._generate_contextual_actions(
@@ -1932,7 +1524,8 @@ class SmartRAGService:
             confidence=analysis.confidence,
             quick_actions=quick_actions,
             is_restored=session.is_restored,
-            is_fallback=False
+            warnings=["search_unavailable"] if filters_applied.get("outcome") == "search_unavailable" else None,
+            is_fallback=bool(analysis.failure_reason)
         )
 
     def _build_compact_strains(self, strains: List[Strain], language: Optional[str] = None) -> List[CompactStrain]:

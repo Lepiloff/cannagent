@@ -164,5 +164,6 @@ Thumbs.db
 *.md
 /CLAUDE.md
 /private_docs/README.md
+/private_docs/budtender_checks_*/
 
 .claude/

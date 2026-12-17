@@ -84,40 +84,46 @@ class OpenAILLM(LLMInterface):
         from langchain_openai import OpenAIEmbeddings, ChatOpenAI
 
         self.embeddings = OpenAIEmbeddings(
-            model=os.getenv('EMBEDDING_MODEL', 'text-embedding-3-small'),
-            openai_api_key=api_key
+            model=os.getenv("EMBEDDING_MODEL", "text-embedding-3-small"),
+            openai_api_key=api_key, max_retries=0, request_timeout=5,
         )
+        self.analysis_model_name = self.model_for("analysis")
+        self.response_model_name = self.model_for("response")
+        analysis_params = self._chat_params("analysis", self.analysis_model_name)
+        self.analysis_identity = ("openai", self.analysis_model_name, analysis_params)
+        self.analysis_model = ChatOpenAI(openai_api_key=api_key, **analysis_params)
         self.chat_model = ChatOpenAI(
-            model=self._get_agent_model(),
-            openai_api_key=api_key,
-            temperature=self._get_agent_temperature(),
-            max_tokens=2048,
+            openai_api_key=api_key, **self._chat_params("response", self.response_model_name)
         )
-        self.analysis_model = ChatOpenAI(
-            model=self._get_agent_model(),
-            openai_api_key=api_key,
-            temperature=self._get_analysis_temperature(),
-            max_tokens=1024,
+        self._structured_cache = {}
+
+    @staticmethod
+    def model_for(role: str) -> str:
+        # Keep the original variable as a compatibility fallback for existing deployments.
+        return (os.getenv(f"OPENAI_{role.upper()}_MODEL")
+                or os.getenv("OPENAI_AGENT_MODEL") or "gpt-6-luna")
+
+    @staticmethod
+    def _chat_params(role: str, model: str) -> dict:
+        prefix = role.upper()
+        analysis = role == "analysis"
+        params = dict(
+            model=model,
+            max_tokens=int(os.getenv(f"{prefix}_MAX_TOKENS", "1024" if analysis else "300")),
+            timeout=float(os.getenv(f"{prefix}_TIMEOUT_SECONDS", "8")),
+            max_retries=0, store=False,
         )
-        self._structured_cache = {}  # schema_class -> structured_model
-
-    @staticmethod
-    def _get_agent_model() -> str:
-        return os.getenv('OPENAI_AGENT_MODEL', 'gpt-4o-mini')
-
-    @staticmethod
-    def _get_agent_temperature() -> float:
-        try:
-            return float(os.getenv('AGENT_TEMPERATURE', '0.7'))
-        except ValueError:
-            return 0.7
-
-    @staticmethod
-    def _get_analysis_temperature() -> float:
-        try:
-            return float(os.getenv('ANALYSIS_TEMPERATURE', '0.2'))
-        except ValueError:
-            return 0.2
+        # Luna rejects non-default temperatures. Explicit None also suppresses
+        # the temperature default injected by some versions of LangChain.
+        effort = os.getenv(f"{prefix}_REASONING_EFFORT")
+        if model.startswith("gpt-6-luna"):
+            params.update(temperature=None, reasoning_effort=effort or "none")
+        else:
+            temp = os.getenv("ANALYSIS_TEMPERATURE" if analysis else "AGENT_TEMPERATURE")
+            params["temperature"] = float(temp or ("0.2" if analysis else "0.7"))
+            if effort:
+                params["reasoning_effort"] = effort
+        return params
 
     def generate_embedding(self, text: str) -> List[float]:
         """Генерация эмбеддинга через OpenAI"""
@@ -224,20 +230,47 @@ class GroqLLM(AnalysisProvider, ResponseProvider):
     def __init__(self, api_key: str):
         from langchain_groq import ChatGroq
 
-        model = os.getenv('GROQ_ANALYSIS_MODEL', 'llama-3.3-70b-versatile')
+        model = os.getenv('GROQ_ANALYSIS_MODEL', 'openai/gpt-oss-120b')
         temperature = float(os.getenv('ANALYSIS_TEMPERATURE', '0.2'))
 
+        self.analysis_model_name = model
+        self.analysis_identity = ("groq", model, temperature,
+                                  os.getenv("ANALYSIS_MAX_TOKENS", "1024"))
         self._model = ChatGroq(
             model=model,
             groq_api_key=api_key,
             temperature=temperature,
-            max_tokens=1024,
+            max_tokens=int(os.getenv("ANALYSIS_MAX_TOKENS", "1024")),
+            timeout=float(os.getenv("ANALYSIS_TIMEOUT_SECONDS", "8")), max_retries=0,
         )
         self._structured_cache = {}
 
     def _get_structured_model(self, output_schema: type):
         if output_schema not in self._structured_cache:
-            self._structured_cache[output_schema] = self._model.with_structured_output(output_schema)
+            if self.analysis_model_name.startswith("openai/gpt-oss-"):
+                from langchain_core.runnables import RunnableLambda
+                schema = output_schema.model_json_schema()
+                # Strict JSON Schema requires all keys, including nullable ones.
+                for obj in [schema, *schema.get("$defs", {}).values()]:
+                    if "properties" in obj:
+                        obj["required"] = list(obj["properties"])
+                        obj["additionalProperties"] = False
+                        for field in obj["properties"].values():
+                            field.pop("default", None)
+                model = self._model.bind(
+                    reasoning_effort="low",
+                    response_format={
+                        "type": "json_schema",
+                        "json_schema": {"name": output_schema.__name__, "strict": True,
+                                        "schema": schema},
+                    },
+                )
+                structured = model | RunnableLambda(
+                    lambda msg: output_schema.model_validate_json(msg.content)
+                )
+            else:
+                structured = self._model.with_structured_output(output_schema)
+            self._structured_cache[output_schema] = structured
         return self._structured_cache[output_schema]
 
     # -- AnalysisProvider --
