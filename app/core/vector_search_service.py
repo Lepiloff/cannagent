@@ -17,7 +17,7 @@ import logging
 from typing import List, Optional, Dict, Any
 
 from sqlalchemy.orm import Query, Session, joinedload, load_only, selectinload
-from app.core.metrics import PIPELINE_DURATION
+from app.core.metrics import TurnTimings
 from sqlalchemy import func, or_, select
 from app.models.database import (
     Feeling, Flavor, Strain as StrainModel, strain_feelings_table, strain_flavors_table,
@@ -35,7 +35,7 @@ class VectorSearchService:
     in a single SQL query instead of one query per strain.
     """
 
-    def __init__(self, embedding_provider: EmbeddingProvider, db_session: Session):
+    def __init__(self, embedding_provider: EmbeddingProvider, db_session: Session, *, timings=None):
         """
         Args:
             embedding_provider: Provider for generating query embeddings
@@ -43,6 +43,7 @@ class VectorSearchService:
         """
         self.llm = embedding_provider  # kept as .llm for backward compat
         self.db = db_session
+        self._timings = timings or TurnTimings()
 
     def search(
         self,
@@ -144,7 +145,7 @@ class VectorSearchService:
         if not ids:
             return []
         s = StrainModel
-        with PIPELINE_DURATION.labels("cards").time():
+        with self._timings.stage("cards"):
             rows = self.db.query(s).options(
                 load_only(s.id, s.name, s.category, s.slug, s.thc, s.cbd, s.cbg,
                           s.dominant_terpene_id),
@@ -188,7 +189,7 @@ class VectorSearchService:
         field = s.embedding_en if language == "en" else s.embedding_es
         if vector is None or not len(vector):
             raise ValueError("Missing query vector")
-        with PIPELINE_DURATION.labels("ranking").time():
+        with self._timings.stage("ranking"):
             rows = (candidates.filter(s.active.is_(True), field.isnot(None))
                     .order_by(field.cosine_distance(vector), s.id).limit(limit).all())
         return self.load_cards([row.id for row in rows])

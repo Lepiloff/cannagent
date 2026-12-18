@@ -4,9 +4,10 @@ import json
 import logging
 import os
 import re
-import time
 import uuid
+from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Query
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
@@ -33,7 +34,7 @@ from app.core.category_filter import FilterFactory
 from app.core.vector_search_service import VectorSearchService
 from app.core.cached_embedding import CachedEmbeddingProvider
 from app.core.cached_analyzer import CachedQueryAnalyzer
-from app.core.metrics import ANALYSIS_RESULTS, CHAT_ATTEMPTS, PIPELINE_DURATION, record_output_leakage
+from app.core.metrics import ANALYSIS_RESULTS, CHAT_ATTEMPTS, TurnTimings, record_output_leakage
 
 # Deterministic Follow-up Executor (FIX-001)
 from app.core.follow_up_executor import FollowUpExecutor, detect_follow_up_intent_keywords
@@ -71,6 +72,19 @@ _NEGATIVE_ALIASES = {
     "mareo": "Dizzy", "mareos": "Dizzy", "mareado": "Dizzy", "mareada": "Dizzy",
     "dizziness": "Dizzy", "sequedad de boca": "Dry mouth", "boca seca": "Dry mouth",
     "ojos secos": "Dry eyes", "cefalea": "Headache",
+}
+
+# Literal homepage buttons from Canna's main_v2 template and EN catalog.
+# Do not broaden to keywords: an edit can add an exclusion or a follow-up.
+_PRESET_EFFECTS = {
+    "es": {
+        "Necesito algo para relajarme después del trabajo": "Relaxed",
+        "Busco una variedad que estimule la creatividad": "Creative",
+    },
+    "en": {
+        "I need something to relax after work": "Relaxed",
+        "I'm looking for a strain that boosts creativity": "Creative",
+    },
 }
 
 # Keep alternatives and ambiguous lists in semantic order in both locales.
@@ -120,9 +134,10 @@ class SmartRAGService:
     - Context-aware session management
     """
 
-    def __init__(self, repository: Optional[StrainRepository] = None, *, db_executor=None):
+    def __init__(self, repository: Optional[StrainRepository] = None, *, db_executor=None, timings=None):
         self.repository = repository
         self.session_manager = get_session_manager()
+        self._timings = timings or TurnTimings()
 
         # When repository is None this instance is used only as an async
         # entry-point (aprocess_contextual_query).  The real DB-bound instance
@@ -174,7 +189,7 @@ class SmartRAGService:
         cached_embedding = CachedEmbeddingProvider(
             registry.get_embedding_provider(), cache_service
         )
-        self.vector_search = VectorSearchService(cached_embedding, repository.db)
+        self.vector_search = VectorSearchService(cached_embedding, repository.db, timings=self._timings)
         self.filter_factory = FilterFactory()
 
         # FIX-001: Deterministic follow-up executor (eliminates hallucinations)
@@ -388,7 +403,7 @@ class SmartRAGService:
                 yield event
 
     @asynccontextmanager
-    async def _db_worker(self):
+    async def _db_worker(self, timings):
         """Keep the request's SQLAlchemy session and all lazy loads on one thread."""
         from app.db.database import SessionLocal
 
@@ -402,14 +417,16 @@ class SmartRAGService:
         def init():
             nonlocal db
             db = SessionLocal()
-            return SmartRAGService(StrainRepository(db), db_executor=executor)
+            return SmartRAGService(StrainRepository(db), db_executor=executor, timings=timings)
 
         def close():
             if db is not None:
                 db.close()
 
         try:
-            yield await run_db(init), run_db
+            with timings.stage("worker_init"):
+                service = await run_db(init)
+            yield service, run_db
         finally:
             # Even cancellation during init queues cleanup after the outstanding work.
             try:
@@ -418,7 +435,7 @@ class SmartRAGService:
                 executor.shutdown(wait=False)
 
     async def _query_events(self, query, session_id, language, request_id, *, streaming):
-        start = time.monotonic()
+        timings = TurnTimings()
         attempt = uuid.uuid4().hex
         mode = "stream" if streaming else "blocking"
         status = "interrupted"
@@ -428,7 +445,7 @@ class SmartRAGService:
         manager = self.session_manager
         try:
             async with manager.async_session_lock(sid) as lock:
-                PIPELINE_DURATION.labels("lock").observe(time.monotonic() - start)
+                timings.since_start("lock")
                 replay = request_id and await manager.aget_completed(sid, request_id, fingerprint)
                 if replay:
                     response = ChatResponse.model_validate(replay)
@@ -436,7 +453,7 @@ class SmartRAGService:
                     send_metadata = True
                 else:
                     session = await manager.aget_or_restore_session(sid)
-                    async with self._db_worker() as (service, run_db):
+                    async with self._db_worker(timings) as (service, run_db):
                         try:
                             turn = await service._prepare_turn(query, language, session, run_db)
                         except SQLAlchemyError as exc:
@@ -472,20 +489,21 @@ class SmartRAGService:
                         payload = response.model_dump(mode="json")
                         payload["response"] = ""
                         if turn.cards:
-                            PIPELINE_DURATION.labels("first_cards").observe(time.monotonic() - start)
+                            timings.since_start("first_cards")
                         yield {"type": "metadata", "data": payload}
 
                     if turn.generate:
                         chunks = []
-                        async for text in service._generate(query, response, streaming):
-                            if not chunks and streaming:
-                                PIPELINE_DURATION.labels("first_text").observe(time.monotonic() - start)
-                            chunks.append(text)
-                            if streaming:
-                                yield {"type": "response_chunk", "text": text}
+                        with timings.stage("generation"):
+                            async for text in service._generate(query, response, streaming):
+                                if not chunks and streaming:
+                                    timings.since_start("first_text")
+                                chunks.append(text)
+                                if streaming:
+                                    yield {"type": "response_chunk", "text": text}
                         response.response = "".join(chunks)
                     elif not send_metadata:
-                        PIPELINE_DURATION.labels("first_text").observe(time.monotonic() - start)
+                        timings.since_start("first_text")
                         yield {"type": "response_chunk", "text": response.response}
 
                     if turn.filters.get("outcome") == "name_unresolved":
@@ -505,7 +523,7 @@ class SmartRAGService:
 
             # A client is free to stop consuming immediately on done.
             if send_metadata:
-                PIPELINE_DURATION.labels("first_text").observe(time.monotonic() - start)
+                timings.since_start("first_text")
                 yield {"type": "metadata", "data": response.model_dump(mode="json")}
             done = {"type": "done"}
             if response.warnings:
@@ -516,8 +534,9 @@ class SmartRAGService:
             raise
         finally:
             CHAT_ATTEMPTS.labels(mode, status).inc()
-            PIPELINE_DURATION.labels("total").observe(time.monotonic() - start)
-            logger.info("Chat attempt=%s mode=%s status=%s", attempt, mode, status)
+            timings.since_start("total")
+            logger.info("Chat attempt=%s mode=%s status=%s stages_ms=%s",
+                        attempt, mode, status, json.dumps(timings.ms, separators=(",", ":")))
 
     async def _generate(self, query: str, response: ChatResponse, streaming: bool):
         lang = response.language
@@ -576,6 +595,23 @@ class SmartRAGService:
             lines.append(" · ".join([card.name, *values]))
         return "\n\n".join(lines)
 
+    @staticmethod
+    def _preset_effect(query: str, language: str, session: ConversationSession) -> Optional[str]:
+        prompts = _PRESET_EFFECTS.get(language, {})
+        if query not in prompts or not _enabled("PRESET_ANALYSIS_ENABLED"):
+            return None
+        if session.awaiting_strain_name or session.is_restored or session.user_preferences:
+            return None
+        # A series of homepage buttons can start new searches. Once a user adds
+        # context, keep the full analyzer in charge of all subsequent turns.
+        if any(turn.get("query") not in prompts for turn in session.conversation_history):
+            return None
+        if set(session.last_search_context or {}) - {"required_effects"}:
+            return None
+        if not session.conversation_history and (session.last_search_context or session.has_strains()):
+            return None
+        return prompts[query]
+
     async def _prepare_turn(self, query, language, session, run_db):
         switch = self._language_switch(query) if _enabled("LANGUAGE_FOLLOWUP") else None
         if switch:
@@ -602,7 +638,8 @@ class SmartRAGService:
                 return _Turn(analysis, cards, {"specific_strain_query": True, "reason": "exact",
                                              "strain_names": analysis.specific_strain_names})
 
-        previous = [] if session.awaiting_strain_name else await run_db(self._get_session_strains, session)
+        effect = self._preset_effect(query, lang, session)
+        previous = [] if effect or session.awaiting_strain_name else await run_db(self._get_session_strains, session)
         if switch:
             analysis = QueryAnalysis(
                 natural_response=("Seguimos en español." if lang == "es" else "Let’s continue in English."),
@@ -611,20 +648,25 @@ class SmartRAGService:
             )
             return _Turn(analysis, previous, {"reason": "language_switch", "is_follow_up": bool(previous)})
 
-        context = self._build_session_context(session)
-        context["recommended_strains"] = [
-            f"{s.name} ({s.category}, THC: {s.thc}%)" if s.thc is not None else s.name
-            for s in previous[:5]
-        ]
         if not _enabled("ANALYSIS_ENABLED"):
             return _Turn(QueryAnalysis.unavailable(lang, "disabled"), [], {})
-        with PIPELINE_DURATION.labels("analysis").time():
-            try:
-                analysis = await self.streamlined_analyzer.aanalyze_query(
-                    user_query=query, session_context=context, explicit_language=lang,
-                )
-            except Exception as exc:
-                analysis = QueryAnalysis.unavailable(lang, failure_reason(exc))
+        if effect:
+            analysis = QueryAnalysis(
+                natural_response=".", detected_language=lang, required_effects=[effect], confidence=1,
+            )
+        else:
+            context = self._build_session_context(session)
+            context["recommended_strains"] = [
+                f"{s.name} ({s.category}, THC: {s.thc}%)" if s.thc is not None else s.name
+                for s in previous[:5]
+            ]
+            with self._timings.stage("analysis"):
+                try:
+                    analysis = await self.streamlined_analyzer.aanalyze_query(
+                        user_query=query, session_context=context, explicit_language=lang,
+                    )
+                except Exception as exc:
+                    analysis = QueryAnalysis.unavailable(lang, failure_reason(exc))
         # An explicit subset of the previous list must not become a fresh
         # catalog search just because none of the cards match the category.
         if (previous and analysis.detected_category and not analysis.failure_reason
@@ -664,9 +706,12 @@ class SmartRAGService:
             if analysis.specific_strain_names:
                 return await run_db(self._specific_turn, query, analysis)
 
-            return await self._ranked_turn(query, analysis, run_db)
+            turn = await self._ranked_turn(query, analysis, run_db)
         except Exception as exc:
-            return self._search_unavailable(analysis, exc)
+            turn = self._search_unavailable(analysis, exc)
+        if effect:
+            turn.filters["reason"] = "preset"
+        return turn
 
     @staticmethod
     def _search_unavailable(analysis, exc):
@@ -784,21 +829,26 @@ class SmartRAGService:
         if fast:
             query = query.with_entities(StrainModel.id)
         if self._introduces_new_search_criteria(analysis):
-            candidates = self._apply_attribute_filters(query.all(), analysis, filters)
-            if not candidates or not fast:
-                return candidates
-            query = query.filter(StrainModel.id.in_([s.id for s in candidates]))
+            if fast and _enabled("SQL_TAG_FILTERS_ENABLED"):
+                query = self._apply_attribute_filters(query, analysis, filters)
+                if not query:
+                    return []
+            else:
+                candidates = self._apply_attribute_filters(query.all(), analysis, filters)
+                if not candidates or not fast:
+                    return candidates
+                query = query.filter(StrainModel.id.in_([s.id for s in candidates]))
             if _enabled("ATTRIBUTE_RANKING_ENABLED") and _requests_combination(query_text):
                 query = self.vector_search.prefer_tag_coverage(query, filters)
         return query if fast else query.all()
 
     async def _ranked_turn(self, query, analysis, run_db):
         filters = {}
-        with PIPELINE_DURATION.labels("filter_sql").time():
+        with self._timings.stage("filter_sql"):
             candidates = await run_db(self._candidates, analysis, filters, query)
         cards = []
         if candidates:
-            with PIPELINE_DURATION.labels("embedding").time():
+            with self._timings.stage("embedding"):
                 vector = await self.vector_search.llm.agenerate_embedding(query)
             cards = await run_db(self.vector_search._search_with_embedding, vector, candidates,
                                  analysis.detected_language, 5)
@@ -1065,239 +1115,105 @@ class SmartRAGService:
 
         return resolved
 
-    def _apply_attribute_filters(
-        self,
-        candidates: List[StrainModel],
-        analysis: QueryAnalysis,
-        filter_params: Dict[str, Any]
-    ) -> List[StrainModel]:
-        """
-        Apply attribute filters with PostgreSQL trigram fuzzy matching
+    def _filter_tags(self, candidates, *matches, exclude=False):
+        """Match any of the supplied relations, without multiplying candidate rows."""
+        if isinstance(candidates, Query):
+            # Uncorrelated sets keep PostgreSQL from repeating the text comparisons
+            # for each strain, especially for exclusions across multiple relations.
+            conditions = []
+            for relation, predicate in matches:
+                links = relation.property.secondary
+                if links is None:  # single dominant terpene
+                    conditions.append(relation.has(predicate))
+                    continue
+                ids = (select(links.c.strain_id).select_from(links)
+                       .join(relation.property.mapper.class_)
+                       .where(links.c.strain_id.is_not(None), predicate))
+                conditions.append(StrainModel.id.in_(ids))
+            match = or_(*conditions)
+            query = candidates.filter(~match if exclude else match)
+            # Preserve the first empty filter and skip further work (including
+            # embeddings). Only one ID crosses the wire per filter group.
+            with self._timings.stage("filter_probe"):
+                return query if query.first() is not None else []
 
-        Handles: flavors, effects, helps_with, negatives, terpenes
-        Uses FuzzyMatcher (trigram similarity) for better matching:
-        - "mint" → "menthol" (similarity: 0.42)
-        - "lemon" → "limonene" (similarity: 0.53)
-        Falls back to ILIKE if fuzzy matcher not available
+        # Rollback path for the materialized ranker or when SQL tag filters are off.
+        candidate_ids = [s.id for s in candidates]
+        matched_ids = set()
+        for relation, predicate in matches:
+            rows = self.repository.db.query(StrainModel.id).join(relation).filter(
+                StrainModel.id.in_(candidate_ids), predicate,
+            ).distinct().all()
+            matched_ids.update(row[0] for row in rows)
+        return [s for s in candidates if (s.id in matched_ids) != exclude]
 
-        Args:
-            candidates: Pre-filtered strains from category/THC/CBD filters
-            analysis: Query analysis with extracted attributes
-            filter_params: Dict to store applied filters for logging
-
-        Returns:
-            Filtered list of strains matching attribute criteria
-        """
+    def _apply_attribute_filters(self, candidates, analysis: QueryAnalysis, filter_params: dict):
+        """Intersect attribute groups. Alternatives within one group are ORed."""
         from app.models.database import Flavor, Feeling, HelpsWith, Negative, Terpene
 
-        filtered = candidates
-        candidate_ids = [s.id for s in filtered]
-
-        # Detect language from analysis
         language = analysis.detected_language
 
-        # Filter by required flavors (trigram fuzzy matching)
-        if analysis.required_flavors:
+        def resolve(values, taxonomy):
+            with self._timings.stage("resolve_tags"):
+                return self._resolve_to_db_values(values, taxonomy, language)
 
-            # Resolve user inputs to DB values using fuzzy matching
-            resolved_flavors = self._resolve_to_db_values(
-                user_inputs=analysis.required_flavors,
-                taxonomy_field="flavors",
-                language=language
-            )
+        def labels(model, terms):
+            return or_(*(
+                column.ilike(f"%{term.lower()}%")
+                for term in terms for column in (model.name_en, model.name_es, model.name)
+            ))
 
-            if resolved_flavors:
-                flavor_query = self.repository.db.query(StrainModel.id if _enabled("SQL_RANKING_ENABLED") else StrainModel).join(
-                    StrainModel.flavors
-                ).filter(
-                    StrainModel.id.in_(candidate_ids)
-                )
+        for values, taxonomy, key, relation, model in (
+            (analysis.required_flavors, "flavors", "flavors", StrainModel.flavors, Flavor),
+            (analysis.required_effects, "feelings", "effects", StrainModel.feelings, Feeling),
+            (analysis.required_helps_with, "helps_with", "helps_with", StrainModel.helps_with, HelpsWith),
+        ):
+            if values and candidates:
+                terms = resolve(values, taxonomy)
+                if terms:
+                    filter_params[key] = terms
+                    candidates = self._filter_tags(candidates, (relation, labels(model, terms)))
 
-                # Build OR conditions for exact/ILIKE matching after fuzzy resolution
-                flavor_conditions = []
-                for flavor in resolved_flavors:
-                    # Try exact match first, then ILIKE fallback
-                    flavor_conditions.append(
-                        (Flavor.name_en.ilike(f"%{flavor.lower()}%")) |
-                        (Flavor.name_es.ilike(f"%{flavor.lower()}%")) |
-                        (Flavor.name.ilike(f"%{flavor.lower()}%"))
-                    )
-
-                # Apply OR logic: any flavor matches
-                if flavor_conditions:
-                    from sqlalchemy import or_
-                    flavor_query = flavor_query.filter(or_(*flavor_conditions))
-                    filtered = flavor_query.distinct().all()
-                    candidate_ids = [s.id for s in filtered]
-                    filter_params['flavors'] = resolved_flavors
-                    logger.info(f"After flavor filter: {len(filtered)} strains")
-
-        # Filter by required effects (feelings) - trigram fuzzy matching
-        if analysis.required_effects and filtered:
-
-            # Resolve user inputs to DB values using fuzzy matching
-            resolved_effects = self._resolve_to_db_values(
-                user_inputs=analysis.required_effects,
-                taxonomy_field="feelings",
-                language=language
-            )
-
-            if resolved_effects:
-                effects_query = self.repository.db.query(StrainModel.id if _enabled("SQL_RANKING_ENABLED") else StrainModel).join(
-                    StrainModel.feelings
-                ).filter(
-                    StrainModel.id.in_(candidate_ids)
-                )
-
-                effect_conditions = []
-                for effect in resolved_effects:
-                    effect_conditions.append(
-                        (Feeling.name_en.ilike(f"%{effect.lower()}%")) |
-                        (Feeling.name_es.ilike(f"%{effect.lower()}%")) |
-                        (Feeling.name.ilike(f"%{effect.lower()}%"))
-                    )
-
-                if effect_conditions:
-                    from sqlalchemy import or_
-                    effects_query = effects_query.filter(or_(*effect_conditions))
-                    filtered = effects_query.distinct().all()
-                    candidate_ids = [s.id for s in filtered]
-                    filter_params['effects'] = resolved_effects
-                    logger.info(f"After effects filter: {len(filtered)} strains")
-
-        # Filter by medical uses (helps_with) - trigram fuzzy matching
-        if analysis.required_helps_with and filtered:
-
-            # Resolve user inputs to DB values using fuzzy matching
-            resolved_helps = self._resolve_to_db_values(
-                user_inputs=analysis.required_helps_with,
-                taxonomy_field="helps_with",
-                language=language
-            )
-
-            if resolved_helps:
-                helps_query = self.repository.db.query(StrainModel.id if _enabled("SQL_RANKING_ENABLED") else StrainModel).join(
-                    StrainModel.helps_with
-                ).filter(
-                    StrainModel.id.in_(candidate_ids)
-                )
-
-                helps_conditions = []
-                for condition in resolved_helps:
-                    helps_conditions.append(
-                        (HelpsWith.name_en.ilike(f"%{condition.lower()}%")) |
-                        (HelpsWith.name_es.ilike(f"%{condition.lower()}%")) |
-                        (HelpsWith.name.ilike(f"%{condition.lower()}%"))
-                    )
-
-                if helps_conditions:
-                    from sqlalchemy import or_
-                    helps_query = helps_query.filter(or_(*helps_conditions))
-                    filtered = helps_query.distinct().all()
-                    candidate_ids = [s.id for s in filtered]
-                    filter_params['helps_with'] = resolved_helps
-                    logger.info(f"After helps_with filter: {len(filtered)} strains")
-
-        # Check both relations before limiting the vector search. Otherwise a
-        # misclassified negative can occupy every slot in the top-up pool.
-        if filtered and (analysis.exclude_negatives or analysis.excluded_feelings):
-            from sqlalchemy import or_
-
-            excluded = set()
-            for key, taxonomy in (("exclude_negatives", "negatives"), ("excluded_feelings", "feelings")):
-                raw = [v.strip() for v in (getattr(analysis, key) or []) if v.strip()]
-                if not raw:
-                    continue
-                resolved = self._resolve_to_db_values(raw, taxonomy, language)
+        # A negative may be classified as a feeling or vice versa. Check both
+        # relations before LIMIT, preserving raw exclusions as well as aliases.
+        excluded = set()
+        for key, taxonomy in (("exclude_negatives", "negatives"), ("excluded_feelings", "feelings")):
+            raw = [v.strip() for v in (getattr(analysis, key) or []) if v.strip()]
+            if raw and candidates:
+                resolved = resolve(raw, taxonomy)
                 filter_params[key] = resolved
                 excluded.update(_excluded_effect_terms([*raw, *resolved]))
 
-            if excluded:
-                def rejected_ids(relation, model):
-                    matches = [
-                        col.icontains(term, autoescape=True)
-                        for term in sorted(excluded)
-                        for col in (model.name_en, model.name_es, model.name)
-                    ]
-                    return self.repository.db.query(StrainModel.id).join(relation).filter(
-                        StrainModel.active.is_(True), or_(*matches)
-                    )
+        if excluded:
+            def blocked(model):
+                return or_(*(
+                    column.icontains(term, autoescape=True)
+                    for term in sorted(excluded) for column in (model.name_en, model.name_es, model.name)
+                ))
 
-                rejected = rejected_ids(StrainModel.negatives, Negative).union(
-                    rejected_ids(StrainModel.feelings, Feeling)
-                )
-                excluded_ids = {row.id for row in rejected}
-                filtered = [s for s in filtered if s.id not in excluded_ids]
-                candidate_ids = [s.id for s in filtered]
-
-        # Exclude strains whose flavors the user explicitly negated
-        # ("indica but not earthy" -> excluded_flavors=[earthy]).
-        if analysis.excluded_flavors and filtered:
-            resolved_excluded_flavors = self._resolve_to_db_values(
-                user_inputs=analysis.excluded_flavors,
-                taxonomy_field="flavors",
-                language=language,
+            candidates = self._filter_tags(
+                candidates, (StrainModel.negatives, blocked(Negative)),
+                (StrainModel.feelings, blocked(Feeling)), exclude=True,
             )
 
-            if resolved_excluded_flavors:
-                flavors_exclude_query = self.repository.db.query(StrainModel.id).join(
-                    StrainModel.flavors
-                ).filter(
-                    StrainModel.id.in_(candidate_ids)
+        if analysis.excluded_flavors and candidates:
+            terms = resolve(analysis.excluded_flavors, "flavors")
+            if terms:
+                filter_params["excluded_flavors"] = terms
+                candidates = self._filter_tags(
+                    candidates, (StrainModel.flavors, labels(Flavor, terms)), exclude=True,
                 )
-                flavor_exclude_conditions = []
-                for flavor in resolved_excluded_flavors:
-                    flavor_exclude_conditions.append(
-                        (Flavor.name_en.ilike(f"%{flavor.lower()}%")) |
-                        (Flavor.name_es.ilike(f"%{flavor.lower()}%")) |
-                        (Flavor.name.ilike(f"%{flavor.lower()}%"))
-                    )
-                if flavor_exclude_conditions:
-                    from sqlalchemy import or_
-                    flavors_exclude_query = flavors_exclude_query.filter(or_(*flavor_exclude_conditions))
-                    exclude_ids = [row[0] for row in flavors_exclude_query.distinct().all()]
-                    filtered = [s for s in filtered if s.id not in exclude_ids]
-                    candidate_ids = [s.id for s in filtered]
-                    filter_params['excluded_flavors'] = resolved_excluded_flavors
-                    logger.info(f"After excluding flavors: {len(filtered)} strains")
 
-        # Filter by terpenes (scientific names) - trigram fuzzy matching
-        if analysis.required_terpenes and filtered:
-
-            # Resolve user inputs to DB values using fuzzy matching
-            resolved_terpenes = self._resolve_to_db_values(
-                user_inputs=analysis.required_terpenes,
-                taxonomy_field="terpenes",
-                language=language
-            )
-
-            if resolved_terpenes:
-                terpene_conditions = []
-                for terpene in resolved_terpenes:
-                    terpene_conditions.append(Terpene.name.ilike(f"%{terpene.lower()}%"))
-
-                if terpene_conditions:
-                    from sqlalchemy import or_
-                    dominant_ids_query = self.repository.db.query(StrainModel.id).join(
-                        StrainModel.dominant_terpene
-                    ).filter(
-                        StrainModel.id.in_(candidate_ids),
-                        or_(*terpene_conditions),
-                    )
-                    other_ids_query = self.repository.db.query(StrainModel.id).join(
-                        StrainModel.other_terpenes
-                    ).filter(
-                        StrainModel.id.in_(candidate_ids),
-                        or_(*terpene_conditions),
-                    )
-                    terpene_ids = {row[0] for row in dominant_ids_query.distinct().all()}
-                    terpene_ids.update(row[0] for row in other_ids_query.distinct().all())
-                    filtered = [s for s in filtered if s.id in terpene_ids]
-                    candidate_ids = [s.id for s in filtered]
-                    filter_params['terpenes'] = resolved_terpenes
-                    logger.info(f"After terpenes filter: {len(filtered)} strains")
-
-        return filtered
+        if analysis.required_terpenes and candidates:
+            terms = resolve(analysis.required_terpenes, "terpenes")
+            if terms:
+                filter_params["terpenes"] = terms
+                condition = or_(*(Terpene.name.ilike(f"%{term.lower()}%") for term in terms))
+                candidates = self._filter_tags(
+                    candidates, (StrainModel.dominant_terpene, condition),
+                    (StrainModel.other_terpenes, condition),
+                )
+        return candidates
 
     def _build_session_context(self, session: ConversationSession) -> Dict[str, Any]:
         """Build minimal session context for streamlined analyzer"""
@@ -1500,7 +1416,7 @@ class SmartRAGService:
             source = "fallback"
             response_filters["reason"] = "analysis_unavailable"
         elif response_filters.get("reason") in (
-            "quick_pre_filter", "commerce", "security", "exact", "language_switch", "catalog_unavailable"
+            "quick_pre_filter", "commerce", "security", "exact", "language_switch", "catalog_unavailable", "preset"
         ):
             source = "local"
         else:

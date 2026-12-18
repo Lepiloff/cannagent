@@ -259,6 +259,95 @@ def set_analysis(pipeline, **kwargs):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("lang,relax,creative", [
+    ("es", "Necesito algo para relajarme después del trabajo", "Busco una variedad que estimule la creatividad"),
+    ("en", "I need something to relax after work", "I'm looking for a strain that boosts creativity"),
+])
+async def test_exact_homepage_buttons_reuse_ranking_and_preserve_turns(
+    pipeline, stream, lang, relax, creative, monkeypatch, caplog
+):
+    import json
+
+    def candidates(self, analysis, filters, query):
+        filters["effects"] = analysis.required_effects
+        return pipeline.cards
+
+    monkeypatch.setattr(SmartRAGService, "_candidates", candidates)
+    caplog.set_level("INFO", logger="app.core.smart_rag_service")
+    for query, effect in [(relax, "Relaxed"), (creative, "Creative")]:
+        result = await ask(pipeline, query, lang, stream)
+        filters = result["filters_applied"]
+        assert filters["analysis_source"] == "local" and filters["effects"] == [effect]
+        assert result["language"] == lang and not result["is_fallback"]
+        assert [card["id"] for card in result["recommended_strains"]] == [1, 2, 3, 4, 5]
+        assert result["response"] == pipeline.sessions.saved[-1].conversation_history[-1]["response"]
+        assert pipeline.sessions.saved[-1].last_search_context == {"required_effects": [effect]}
+    pipeline.llm.agenerate_structured_response.assert_not_awaited()
+    assert [call.args[0] for call in pipeline.llm.agenerate_embedding.await_args_list] == [relax, creative]
+    assert len(pipeline.sessions.saved[-1].conversation_history) == 2
+    records = [r.getMessage() for r in caplog.records if "Chat attempt=" in r.getMessage()]
+    assert len(records) == 2
+    for record in records:
+        assert relax not in record and creative not in record and "Example 1" not in record
+        stages = json.loads(record.split("stages_ms=")[1])
+        assert {"filter_sql", "embedding", "first_text", "generation", "total"} <= stages.keys()
+        assert ("first_cards" in stages) == stream
+        assert "analysis" not in stages
+    # Free text after both shortcuts must still see the previous session.
+    monkeypatch.setattr(SmartRAGService, "_get_session_strains", lambda *args: pipeline.cards)
+    set_analysis(pipeline, is_follow_up=True)
+    followup = await ask(pipeline, "¿Por qué?" if lang == "es" else "Why?", lang, stream)
+    assert not followup["is_fallback"]
+    pipeline.llm.agenerate_structured_response.assert_awaited_once()
+    context = pipeline.llm.agenerate_structured_response.await_args.args[1]
+    assert creative[:40] in context and "Example 1" in context and "Example 5" in context
+    assert pipeline.sessions.saved[-1].conversation_history[-2]["query"] == creative
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["edited", "history", "exclusions", "restore", "name", "language", "off"])
+async def test_preset_never_skips_context_or_an_edited_request(pipeline, monkeypatch, case):
+    query = "I need something to relax after work"
+    session = ConversationSession(session_id="test")
+    if case == "edited":
+        query += " without hunger"
+    elif case == "history":
+        session.add_conversation_entry("No hunger", "OK")
+    elif case == "exclusions":
+        session.add_conversation_entry(query, "OK")
+        session.last_search_context = {"excluded_feelings": ["Hungry"]}
+    elif case == "restore":
+        session.is_restored = True
+    elif case == "name":
+        session.awaiting_strain_name = True
+    elif case == "off":
+        monkeypatch.setenv("PRESET_ANALYSIS_ENABLED", "false")
+    pipeline.sessions.saved.append(session)
+    result = await ask(pipeline, query, "es" if case == "language" else "en", False)
+    # The fixture simulates an unavailable analyzer. An accidental shortcut would
+    # silently hide this failure and start a search.
+    assert result["is_fallback"] and not result["recommended_strains"]
+    pipeline.llm.agenerate_structured_response.assert_awaited_once()
+    pipeline.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_preset_respects_disabled_analysis_and_empty_candidates(pipeline, monkeypatch):
+    query = "I need something to relax after work"
+    monkeypatch.setenv("ANALYSIS_ENABLED", "false")
+    assert (await ask(pipeline, query, "en", True))["is_fallback"]
+    monkeypatch.setenv("ANALYSIS_ENABLED", "true")
+    pipeline.sessions.saved.clear()
+    monkeypatch.setattr(SmartRAGService, "_candidates", lambda *args: [])
+    result = await ask(pipeline, query, "en", False)
+    assert result["filters_applied"]["outcome"] == "no_matches"
+    assert result["filters_applied"]["analysis_source"] == "local"
+    pipeline.llm.agenerate_structured_response.assert_not_awaited()
+    pipeline.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 async def test_successful_search_both_modes(pipeline, stream):
     set_analysis(pipeline)
     result = await ask(pipeline, "show me strains", "en", stream)

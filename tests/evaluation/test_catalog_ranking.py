@@ -106,6 +106,8 @@ def tagged_catalog(catalog, monkeypatch):
     def rank(query, language="en", **attrs):
         analysis = QueryAnalysis(natural_response=".", detected_language=language, **attrs)
         candidates = service._candidates(analysis, {}, query)
+        if not candidates:
+            return []
         cards = service.vector_search.rank_cards(vector, candidates, language, 5)
         return [s.id for s in cards]
 
@@ -129,3 +131,41 @@ def test_spanish_flavors_and_cross_relation_exclusion_before_limit(tagged_catalo
     assert tagged_catalog("limón y pino", "es", **attrs, required_effects=["Creative", "Focused"]) == [
         2, 5, 4, 1, 3
     ]
+
+
+@pytest.mark.parametrize("sql_tags", ["true", "false"])
+def test_exclusions_and_empty_intersection_match_rollback(tagged_catalog, monkeypatch, sql_tags):
+    monkeypatch.setenv("SQL_TAG_FILTERS_ENABLED", sql_tags)
+    assert tagged_catalog("foco sin limón", "es", required_effects=["Enfoque"],
+                          excluded_flavors=["Limón"]) == [3]
+    assert tagged_catalog("creative without dizziness", required_effects=["Creative"],
+                          excluded_feelings=["Dizzy"]) == [1, 4, 5]
+    assert tagged_catalog("creative without focus", required_effects=["Creative"],
+                          exclude_negatives=["Focused"]) == [1]
+    assert tagged_catalog("creative without creativity", required_effects=["Creative"],
+                          excluded_feelings=["Creative"]) == []
+
+
+def test_sql_tag_probes_bound_rows_and_stop_at_first_empty_group(catalog, tagged_catalog, monkeypatch):
+    from sqlalchemy import event
+
+    monkeypatch.setenv("SQL_TAG_FILTERS_ENABLED", "true")
+    connection = catalog.connection()
+    reads = []
+
+    def observe(conn, cursor, statement, params, context, executemany):
+        reads.append(cursor.rowcount)
+
+    event.listen(connection, "after_cursor_execute", observe)
+    try:
+        service = SmartRAGService()
+        service.repository = SimpleNamespace(db=catalog)
+        service.filter_factory = FilterFactory()
+        analysis = QueryAnalysis(natural_response=".", required_flavors=["lemon"],
+                                 required_effects=["unknown"], required_helps_with=["Pain"])
+        filters = {}
+        assert service._candidates(analysis, filters) == []
+        assert reads == [1, 0]
+        assert filters == {"flavors": ["lemon"], "effects": ["unknown"]}
+    finally:
+        event.remove(connection, "after_cursor_execute", observe)
