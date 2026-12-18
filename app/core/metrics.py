@@ -1,5 +1,6 @@
 from prometheus_client import Counter, Histogram, Gauge, generate_latest, CONTENT_TYPE_LATEST
 from fastapi import Request, Response
+from contextlib import contextmanager
 from typing import Callable
 import time
 import os
@@ -51,6 +52,32 @@ PIPELINE_DURATION = Histogram(
     "budtender_stage_seconds", "Wall time by processing stage", ["stage"],
     buckets=(.005, .01, .025, .05, .1, .25, .5, 1, 2, 4, 6, 8, 10, 15, 20, 30),
 )
+
+
+class TurnTimings:
+    """Durations for one delivery attempt. Stage names are fixed by the caller."""
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.ms = {}
+
+    def _record(self, name, start):
+        elapsed = time.monotonic() - start
+        PIPELINE_DURATION.labels(name).observe(elapsed)
+        self.ms[name] = self.ms.get(name, 0) + round(elapsed * 1000)
+
+    def since_start(self, name):
+        self._record(name, self.started)
+
+    @contextmanager
+    def stage(self, name):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            self._record(name, start)
+
+
 CHAT_ATTEMPTS = Counter(
     "budtender_attempts_total", "Terminal state per delivery attempt", ["mode", "status"],
 )

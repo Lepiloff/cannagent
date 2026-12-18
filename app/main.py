@@ -1,3 +1,4 @@
+import asyncio
 import os
 import logging
 from fastapi import FastAPI
@@ -12,6 +13,7 @@ from app.core.logging import setup_logging
 from app.core.metrics import MetricsMiddleware, get_metrics
 from app.core.rate_limiter import rate_limit_handler
 from app.core.cache import get_redis
+from app.core.llm_registry import get_llm_registry
 from app.core.taxonomy_init import initialize_taxonomy_system
 
 # Setup logging
@@ -19,31 +21,36 @@ setup_logging()
 logger = logging.getLogger(__name__)
 APP_VERSION = "1.0.1"
 
+
+def _warm_taxonomy():
+    # Requests create their own DB-bound cache and matcher on the chat DB thread.
+    # Release the startup connection even if warming one of the languages fails.
+    with SessionLocal() as db_session:
+        initialize_taxonomy_system(db_session, get_redis(), warm_cache=True)
+
+
+def _warm_llm():
+    # Construct the process-local clients only. Do not send a prompt or fetch
+    # tokenizer data over the network during readiness.
+    get_llm_registry().get_default_llm()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan event handler"""
     # Startup
     logger.info("🚀 Starting AI Budtender application...")
 
-    # Initialize DB-Aware Taxonomy System
     try:
-        db_session = SessionLocal()
-        redis_client = get_redis()
-
-        taxonomy_system = initialize_taxonomy_system(
-            db_session=db_session,
-            redis_client=redis_client,
-            warm_cache=True
-        )
-
-        if taxonomy_system:
-            logger.info("✅ Taxonomy system initialized successfully")
-        else:
-            logger.warning("⚠️ Taxonomy system not initialized (disabled)")
-
+        await asyncio.to_thread(_warm_taxonomy)
     except Exception as e:
-        logger.error(f"❌ Failed to initialize taxonomy system: {e}")
-        logger.warning("Application will continue without taxonomy cache")
+        logger.warning("Taxonomy startup failed (%s)", type(e).__name__)
+
+    if os.getenv("WARM_LLM_CLIENTS", "true").lower() in {"true", "1", "yes", "on"}:
+        try:
+            await asyncio.to_thread(_warm_llm)
+        except Exception as e:
+            logger.warning("LLM startup failed (%s), will retry on demand", type(e).__name__)
 
     logger.info("✅ Application startup complete")
 
