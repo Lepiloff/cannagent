@@ -560,6 +560,7 @@ async def test_exact_homepage_buttons_reuse_ranking_and_preserve_turns(
         assert relax not in record and creative not in record and "Example 1" not in record
         stages = json.loads(record.split("stages_ms=")[1])
         assert {"filter_sql", "embedding", "first_text", "generation", "total"} <= stages.keys()
+        assert {"embedding_cache_read", "embedding_provider", "embedding_cache_write"} <= stages.keys()
         assert ("first_cards" in stages) == stream
         assert "analysis" not in stages
     # Free text after both shortcuts must still see the previous session.

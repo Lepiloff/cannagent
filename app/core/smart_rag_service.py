@@ -221,7 +221,7 @@ class SmartRAGService:
 
         # Wrap embedding provider with transparent cache
         cached_embedding = CachedEmbeddingProvider(
-            registry.get_embedding_provider(), cache_service
+            registry.get_embedding_provider(), cache_service, timings=self._timings
         )
         self.vector_search = VectorSearchService(cached_embedding, repository.db, timings=self._timings)
         self.filter_factory = FilterFactory()
