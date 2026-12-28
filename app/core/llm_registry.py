@@ -13,6 +13,7 @@ import logging
 import os
 from typing import Optional
 
+from app.core.analysis_fallback import AnalysisFallback
 from app.core.llm_interface import (
     AnalysisProvider,
     EmbeddingProvider,
@@ -39,6 +40,7 @@ class LLMRegistry:
     def __init__(self):
         self._default: Optional[LLMInterface] = None
         self._analysis: Optional[AnalysisProvider] = None
+        self._analysis_fallback: Optional[AnalysisFallback] = None
         self._response: Optional[ResponseProvider] = None
         self._embedding: Optional[EmbeddingProvider] = None
         self._prompt_strategy: Optional[PromptStrategy] = None
@@ -58,12 +60,22 @@ class LLMRegistry:
                 try:
                     from app.core.llm_interface import GroqLLM
                     self._analysis = GroqLLM(groq_api_key)
-                    self._prompt_strategy = (OpenAIPromptStrategy()
-                                             if self._analysis.analysis_model_name.startswith("openai/gpt-oss-")
+                    self._prompt_strategy = (OpenAIPromptStrategy() if self._analysis.strict_schema
                                              else GroqPromptStrategy())
                     logger.info(f"Analysis provider: Groq ({os.getenv('GROQ_ANALYSIS_MODEL', 'openai/gpt-oss-120b')})")
                 except ImportError as e:
                     logger.warning(f"Failed to load GroqLLM ({e}) — falling back to OpenAI")
+
+        if self._analysis and os.getenv("GROQ_FALLBACK_TO_OPENAI", "true").lower() in {"true", "1", "on", "yes"}:
+            backup = self._ensure_default()
+            if isinstance(backup, OpenAILLM):
+                self._analysis_fallback = AnalysisFallback(
+                    provider=backup,
+                    primary_seconds=float(os.getenv("GROQ_PRIMARY_TIMEOUT_SECONDS", "2.5")),
+                    total_seconds=float(os.getenv("ANALYSIS_TIMEOUT_SECONDS", "8")),
+                )
+            else:
+                logger.warning("Groq recovery disabled: OpenAI analysis client unavailable")
 
         # --- Response provider ---
         # Currently only OpenAI supports streaming response generation.
@@ -98,6 +110,10 @@ class LLMRegistry:
             return self._analysis
         return self._ensure_default()
 
+    def get_analysis_fallback(self) -> Optional[AnalysisFallback]:
+        """Only live chat opts in. Direct evaluations and deploy probes test the primary alone."""
+        return self._analysis_fallback
+
     def analysis_target(self) -> tuple[str, str]:
         provider = self.get_analysis_provider()
         if isinstance(provider, OpenAILLM):
@@ -130,6 +146,7 @@ class LLMRegistry:
 
     def set_analysis_provider(self, provider: AnalysisProvider) -> None:
         self._analysis = provider
+        self._analysis_fallback = None
         logger.info(f"Analysis provider overridden: {type(provider).__name__}")
 
     def set_response_provider(self, provider: ResponseProvider) -> None:

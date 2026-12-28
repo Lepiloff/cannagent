@@ -89,6 +89,10 @@ ANALYSIS_RESULTS = Counter(
     "budtender_analysis_total", "Analysis outcome by source and bounded reason",
     ["source", "reason"],
 )
+ANALYSIS_FAILOVER = Counter(
+    "budtender_analysis_failover_total", "Groq to OpenAI recovery by primary failure",
+    ["reason", "outcome"],
+)
 
 # Security metrics
 PI_DETECTIONS = Counter(
