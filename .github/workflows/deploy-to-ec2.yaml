@@ -420,4 +420,9 @@ jobs:
               if docker exec canagent-api sh -c 'test "$BUDTENDER_PROBE_ON_DEPLOY" = true'; then
                 docker exec canagent-api python -m scripts.check_analysis
               fi
+              # One bounded read for both workers after readiness. A cold
+              # catalog is still usable if PostgreSQL is busy or unavailable.
+              if ! timeout 18s docker exec -e PGCONNECT_TIMEOUT=3 canagent-api timeout -k 2s 14s python -m scripts.warm_catalog; then
+                echo "⚠️ Catalog warmup skipped or incomplete"
+              fi
           EOF

@@ -16,6 +16,9 @@ except Exception:  # type: ignore
 
 logger = get_logger(__name__)
 
+# Optional vector cache only. Session reads, locks and replay have separate budgets.
+_EMBEDDING_CACHE_TIMEOUT = 0.25
+
 
 class CacheService:
     """Redis-based caching service for embeddings and responses."""
@@ -48,12 +51,12 @@ class CacheService:
         try:
             if not self.cache:
                 return None
-            embedding = await self.cache.get(cache_key)
+            embedding = await self.cache.get(cache_key, timeout=_EMBEDDING_CACHE_TIMEOUT)
             if embedding:
                 logger.debug("Cache hit for embedding", text_length=len(text))
                 return embedding
         except Exception as e:
-            logger.warning("Cache get failed", error=str(e))
+            logger.warning("Embedding cache read failed", error=type(e).__name__)
         
         logger.debug("Cache miss for embedding", text_length=len(text))
         return None
@@ -64,11 +67,12 @@ class CacheService:
         try:
             if not self.cache:
                 return False
-            await self.cache.set(cache_key, embedding, ttl=int(os.getenv('EMBEDDING_CACHE_TTL', '86400')))
+            await self.cache.set(cache_key, embedding, ttl=int(os.getenv('EMBEDDING_CACHE_TTL', '86400')),
+                                 timeout=_EMBEDDING_CACHE_TIMEOUT)
             logger.debug("Cached embedding", text_length=len(text))
             return True
         except Exception as e:
-            logger.warning("Cache set failed", error=str(e))
+            logger.warning("Embedding cache write failed", error=type(e).__name__)
             return False
 
     # ---------- Persistent simple helpers for sync Redis users ----------

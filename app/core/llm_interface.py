@@ -87,6 +87,12 @@ class OpenAILLM(LLMInterface):
             model=os.getenv("EMBEDDING_MODEL", "text-embedding-3-small"),
             openai_api_key=api_key, max_retries=0, request_timeout=5,
         )
+        # A shallow copy shares the HTTP clients without changing tokenization
+        # for concurrent requests, long inputs or the document indexer.
+        self._short_embeddings = self.embeddings
+        if (self.embeddings.model == "text-embedding-3-small"
+                and os.getenv("DIRECT_QUERY_EMBEDDINGS", "true").lower() in {"1", "true", "yes", "on"}):
+            self._short_embeddings = self.embeddings.model_copy(update={"check_embedding_ctx_length": False})
         self.analysis_model_name = self.model_for("analysis")
         self.response_model_name = self.model_for("response")
         analysis_params = self._chat_params("analysis", self.analysis_model_name)
@@ -153,8 +159,10 @@ class OpenAILLM(LLMInterface):
         return response.content
 
     async def agenerate_embedding(self, text: str) -> List[float]:
-        """Async генерация эмбеддинга через LangChain ainvoke"""
-        return await self.embeddings.aembed_query(text)
+        # Check the final text after normalization. Even 500 four-byte characters
+        # fit the model context. Avoid a tokenizer download on a cold worker.
+        client = self._short_embeddings if 0 < len(text) <= 500 else self.embeddings
+        return await client.aembed_query(text)
 
     async def agenerate_response(self, prompt: str) -> str:
         """Async генерация ответа через LangChain ainvoke"""
@@ -340,4 +348,4 @@ def get_llm() -> LLMInterface:
     if mock_mode or not openai_api_key:
         return MockLLM()
     else:
-        return OpenAILLM(openai_api_key) 
+        return OpenAILLM(openai_api_key)
