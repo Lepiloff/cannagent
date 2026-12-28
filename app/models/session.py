@@ -13,6 +13,7 @@ class ConversationSession(BaseModel):
     last_activity: datetime = Field(default_factory=datetime.now, description="Last activity timestamp")
     detected_language: Optional[str] = Field(default=None, description="Detected user language (es/en)")
     awaiting_strain_name: bool = False
+    pending_strain_names: List[str] = Field(default_factory=list)
     preferred_language: Optional[str] = None
     is_restored: bool = Field(default=False, description="Flag for restored session")
     

@@ -10,7 +10,9 @@ from app.core.category_filter import FilterFactory
 from app.core.smart_rag_service import SmartRAGService
 from app.core.streamlined_analyzer import QueryAnalysis
 from app.core.vector_search_service import VectorSearchService
+from app.db.repository import StrainRepository
 from app.models.database import Strain
+from app.models.session import ConversationSession
 from .eval_analysis import _load_catalog_context
 
 
@@ -65,6 +67,28 @@ def test_loads_both_locales_without_shared_redis(monkeypatch):
         assert "Soñoliento" in context.taxonomy_cache.get_taxonomy("es")["feelings"]
     finally:
         engine.dispose()
+
+
+def test_local_name_search_uses_active_rows_matching_numbers_and_real_tags(catalog, tagged_catalog):
+    if not catalog.scalar(text("SELECT to_regprocedure('similarity(text,text)') IS NOT NULL")):
+        pytest.skip("pg_trgm required for the name shortlist")
+    catalog.execute(text("""
+        UPDATE pg_temp.strains_strain SET name = CASE id
+            WHEN 1 THEN 'Cafe Racer' WHEN 2 THEN 'Blue Dream' WHEN 3 THEN 'Racer 12'
+            WHEN 4 THEN 'Lemon Tart' WHEN 5 THEN 'Dead Racer' END, active = id <> 5;
+    """))
+    service = SmartRAGService()
+    service.repository = StrainRepository(catalog)
+    service.vector_search = VectorSearchService(None, catalog)
+    session = ConversationSession(session_id="test")
+    for query in ("lemon", "limón", "creative", "relaxation", "sueño", "sleep", "Racer 13"):
+        assert service._local_name_turn(query, "en", session) is None
+    for query, name in (("racer", "Cafe Racer"), ("Blue Dreem", "Blue Dream")):
+        suggested = service._local_name_turn(query, "en", session)
+        assert not suggested.cards and suggested.filters["name_suggestions"] == [name]
+    assert service._local_name_turn("Cafe Racer con sabor a limón", "es", session).cards[0].id == 1
+    missing = service._local_name_turn("Cafe Racer with pine flavor", "en", session)
+    assert not missing.cards and missing.filters["unconfirmed_field"] == "flavors"
 
 
 @pytest.fixture

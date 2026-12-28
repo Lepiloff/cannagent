@@ -135,6 +135,24 @@ async def test_bad_analysis_is_not_cached_and_recovery_is_immediate():
     assert llm.agenerate_structured_response.await_count == 5
 
 
+@pytest.mark.asyncio
+async def test_analysis_timing_separates_taxonomy_from_provider_and_skips_cache_hits(monkeypatch):
+    from app.core.metrics import TurnTimings
+
+    times = TurnTimings()
+    llm = AsyncMock()
+    llm.analysis_identity = "timing-check"
+    llm.agenerate_structured_response.return_value = QueryAnalysis(natural_response="ok")
+    analyzer = StreamlinedQueryAnalyzer(llm, context_builder=MagicMock(), timings=times)
+    monkeypatch.setattr(analyzer, "_build_db_context_section", lambda *args: "test")
+    cached = CachedQueryAnalyzer(analyzer, Cache())
+    await cached.aanalyze_query("catalog question", explicit_language="en")
+    assert {"analysis_taxonomy", "analysis_provider"} <= times.ms.keys()
+    times.ms.clear()
+    assert (await cached.aanalyze_query("catalog question", explicit_language="en")).cache_hit
+    assert "analysis_taxonomy" in times.ms and "analysis_provider" not in times.ms
+
+
 def test_separate_openai_clients(monkeypatch):
     monkeypatch.setenv("OPENAI_AGENT_MODEL", "legacy")
     monkeypatch.setenv("OPENAI_ANALYSIS_MODEL", "gpt-6-luna")
@@ -255,6 +273,257 @@ def set_analysis(pipeline, **kwargs):
     async def analyze(*args):
         return QueryAnalysis(natural_response="...", detected_language="en", **kwargs)
     pipeline.llm.agenerate_structured_response.side_effect = analyze
+
+
+@pytest.fixture
+def named_catalog(pipeline, monkeypatch):
+    from app.models.database import Flavor
+
+    for card, name in zip(pipeline.cards, ("Cafe Racer", "Blue Dream", "Oreoz", "Gelato #41", "Blue Ice")):
+        card.name = name
+    pipeline.cards[2].flavors = [Flavor(name="vanilla", name_en="vanilla", name_es="Vainilla")]
+
+    def lookup(self, names):
+        return [s for name in names for s in pipeline.cards if s.active and s.name.casefold() == name.casefold()]
+
+    monkeypatch.setattr(SmartRAGService, "_named_cards", lookup)
+    monkeypatch.setattr("app.db.repository.StrainRepository.similar_names",
+                        lambda self, term: [s.name for s in pipeline.cards if s.active])
+    return pipeline
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("query,lang,answer,expected", [
+    ("Racer", "en", "Yes", "Cafe Racer"),
+    ("¿Qué es la variedad Blue Dreem?", "es", "Sí", "Blue Dream"),
+    ("Tell me about Blue Drema", "en", "Blue Dream", "Blue Dream"),
+])
+async def test_suggest_then_confirm_in_either_transport(named_catalog, stream, query, lang, answer, expected):
+    p = named_catalog
+    result = await ask(p, query, lang, stream)
+    assert not result["recommended_strains"] and expected in result["response"]
+    assert result["filters_applied"]["analysis_source"] == "local"
+    assert result["filters_applied"]["outcome"] == "name_unresolved"
+    assert result["quick_actions"] == [expected]
+    assert not p.sessions.saved[-1].has_strains()
+    p.sessions.saved[-1] = ConversationSession.from_json(p.sessions.saved[-1].to_json())
+    confirmed = await ask(p, answer, lang, not stream)
+    assert [s["name"] for s in confirmed["recommended_strains"]] == [expected]
+    assert not p.sessions.saved[-1].awaiting_strain_name
+    assert not p.sessions.saved[-1].pending_strain_names
+    p.llm.agenerate_structured_response.assert_not_awaited()
+    p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_confirmation_rechecks_active_cards_and_does_not_restore_stale_results(named_catalog):
+    p = named_catalog
+    await ask(p, "Racer", "en", False)
+    p.cards[0].active = False
+    missing = await ask(p, "yes", "en", True)
+    assert not missing["recommended_strains"] and not p.sessions.saved[-1].pending_strain_names
+    assert "Cafe Racer" not in missing["response"]
+    p.llm.agenerate_structured_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_multiple_names_need_a_specific_choice(named_catalog):
+    p = named_catalog
+    p.cards[1].name = "Lemon Racer"
+    first = await ask(p, "Racer", "es", True)
+    assert first["quick_actions"] == ["Cafe Racer", "Lemon Racer"]
+    ambiguous = await ask(p, "sí", "es", False)
+    assert not ambiguous["recommended_strains"] and ambiguous["quick_actions"] == first["quick_actions"]
+    chosen = await ask(p, "la segunda", "es", True)
+    assert [card["name"] for card in chosen["recommended_strains"]] == ["Lemon Racer"]
+    p.llm.agenerate_structured_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unrelated_turn_cancels_pending_confirmation(named_catalog):
+    await ask(named_catalog, "Racer", "en", False)
+    await ask(named_catalog, "how much is it?", "en", True)
+    assert not named_catalog.sessions.saved[-1].pending_strain_names
+    assert not (await ask(named_catalog, "yes", "en", False))["recommended_strains"]
+
+
+@pytest.mark.asyncio
+async def test_decline_then_search_by_attribute_never_reuses_wrong_name(named_catalog, monkeypatch):
+    p = named_catalog
+
+    def candidates(self, analysis, filters, query):
+        assert not analysis.is_follow_up and analysis.required_flavors == ["vanilla"]
+        return [s for s in p.cards if any(f.name == "vanilla" for f in s.flavors)]
+
+    monkeypatch.setattr(SmartRAGService, "_candidates", candidates)
+    monkeypatch.setattr("app.core.vector_search_service.VectorSearchService._search_with_embedding",
+                        lambda self, vector, candidates, lang, limit: candidates[:limit])
+    await ask(p, "Racer", "en", True)
+    declined = await ask(p, "no", "en", False)
+    assert "flavor" in declined["response"] and not p.sessions.saved[-1].pending_strain_names
+    p.llm.agenerate_structured_response.assert_not_awaited()
+    set_analysis(p, is_follow_up=True, required_flavors=["vanilla"])
+    result = await ask(p, "Then show me options with vanilla", "en", True)
+    assert [s["name"] for s in result["recommended_strains"]] == ["Oreoz"]
+    assert not p.sessions.saved[-1].awaiting_strain_name
+    p.llm.agenerate_embedding.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_name_correction_in_history_does_not_drop_variant(named_catalog, monkeypatch):
+    p = named_catalog
+    monkeypatch.setattr(SmartRAGService, "_get_session_strains",
+                        lambda self, session: [p.cards[i - 1] for i in session.get_last_strains()])
+    await ask(p, "Oreoz", "en", False)
+    set_analysis(p, is_follow_up=True, specific_strain_names=["Oreoz"], follow_up_intent={"action": "describe"})
+    next_turn = await ask(p, "Banana Oreoz", "en", True)
+    assert not next_turn["recommended_strains"]
+    assert next_turn["filters_applied"]["name_suggestions"] == ["Oreoz"]
+    confirmed = await ask(p, "yes", "en", True)
+    assert [s["name"] for s in confirmed["recommended_strains"]] == ["Oreoz"]
+
+
+@pytest.mark.asyncio
+async def test_missing_number_and_shared_prefix_do_not_pick_a_variant(named_catalog):
+    p = named_catalog
+    p.cards[0].name, p.cards[1].name = "Forbidden Fruit", "Forbidden Guava"
+    first = await ask(p, "¿Qué es la variedad Forbbiden Beny?", "es", False)
+    assert "Forbidden" in first["response"] and "número" not in first["response"]
+    assert not first["recommended_strains"] and not p.sessions.saved[-1].pending_strain_names
+    second = await ask(p, "Gelato #42 strain", "en", True)
+    assert not second["recommended_strains"] and "41" not in second["response"]
+    assert not p.sessions.saved[-1].pending_strain_names
+    p.llm.agenerate_structured_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_named_followup_rechecks_flavor_even_if_model_omits_it(named_catalog, monkeypatch):
+    p = named_catalog
+    monkeypatch.setattr(SmartRAGService, "_get_session_strains",
+                        lambda self, session: [p.cards[i - 1] for i in session.get_last_strains()])
+    await ask(p, "Oreoz", "en", True)
+    set_analysis(p, is_follow_up=True, specific_strain_names=["Oreoz"], follow_up_intent={"action": "describe"})
+    result = await ask(p, "Oreoz with banana flavor", "en", False)
+    assert not result["recommended_strains"]
+    assert result["filters_applied"]["unconfirmed_field"] == "flavors"
+    assert result["filters_applied"]["analysis_source"] == "provider"
+
+
+@pytest.mark.asyncio
+async def test_named_flavors_use_bilingual_exact_labels_and_respect_alternatives(named_catalog):
+    p = named_catalog
+    from app.models.database import Flavor
+    p.cards[2].flavors.append(Flavor(name="pineapple", name_es="Piña"))
+    set_analysis(p, specific_strain_names=["Oreoz"], required_flavors=["pine", "vainilla"])
+    result = await ask(p, "Oreoz with pine and vanilla", "en", True)
+    assert not result["recommended_strains"]
+    allowed = await ask(p, "Oreoz with pine or vanilla", "en", False)
+    assert [s["name"] for s in allowed["recommended_strains"]] == ["Oreoz"]
+
+
+@pytest.mark.asyncio
+async def test_specific_missing_name_changes_question_on_repeat(named_catalog):
+    p = named_catalog
+    set_analysis(p, specific_strain_names=["Drip Juicy"])
+    first = await ask(p, "Drip Juicy", "es", True)
+    second = await ask(p, "¿Conoces una variedad híbrida llamada Drip Juicy?", "es", False)
+    assert "número" not in first["response"] + second["response"]
+    assert first["response"] != second["response"] and "sabor" in second["response"]
+    assert not first["recommended_strains"] and not second["recommended_strains"]
+    assert p.llm.agenerate_structured_response.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_unresolved_name_skips_a_second_provider_call(named_catalog):
+    p = named_catalog
+    set_analysis(p, specific_strain_names=["Drip Juicy"])
+    await ask(p, "Drip Juicy", "en", False)
+    result = await ask(p, "Drip Juicy", "en", True)
+    assert "flavor" in result["response"]
+    p.llm.agenerate_structured_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query,lang,expected", [
+    ("Oreoz with banana flavor", "en", "vanilla"),
+    ("Oreoz con sabor a plátano", "es", "Vainilla"),
+])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_explicit_missing_flavor_is_not_a_match(named_catalog, query, lang, expected, stream):
+    p = named_catalog
+    result = await ask(p, query, lang, stream)
+    assert not result["recommended_strains"]
+    assert result["filters_applied"]["outcome"] == "criteria_unconfirmed"
+    assert "Oreoz" in result["response"] and expected in result["response"]
+    assert result["response"] == p.sessions.saved[-1].conversation_history[-1]["response"]
+    p.llm.agenerate_structured_response.assert_not_awaited()
+    p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["Oreoz banana cream", "Banana Oreoz"])
+async def test_shortened_variant_is_never_an_exact_match(named_catalog, query):
+    p = named_catalog
+    set_analysis(p, specific_strain_names=["Oreoz"])
+    result = await ask(p, query, "en", True)
+    assert not result["recommended_strains"]
+    assert result["filters_applied"]["outcome"] == "name_unresolved"
+    assert "Oreoz" in result["response"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attrs", [
+    {"required_flavors": ["banana"]}, {"required_effects": ["Creative"]},
+    {"detected_category": "Indica"}, {"required_terpenes": ["Myrcene"]},
+    {"required_helps_with": ["Pain"]}, {"thc_level": "high"}, {"cbd_level": "low"},
+])
+async def test_structured_named_requirements_are_checked_even_without_summaries(named_catalog, attrs, monkeypatch):
+    p = named_catalog
+    monkeypatch.setenv("CARD_SUMMARIES", "false")
+    set_analysis(p, specific_strain_names=["Oreoz"], **attrs)
+    result = await ask(p, "Can you check Oreoz for this requirement?", "en", True)
+    assert not result["recommended_strains"]
+    assert result["filters_applied"]["outcome"] == "criteria_unconfirmed"
+    assert result["filters_applied"]["analysis_source"] == "provider"
+    assert "Oreoz" in result["response"] and not result["warnings"]
+    p.llm.agenerate_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query,lang", [
+    ("What is the strain Blue Dream?", "en"), ("¿Qué es la variedad Blue Dream?", "es"),
+    ("Blue Dream strain", "en"), ("Cuéntame sobre Blue Dream", "es"),
+    ("Oreoz con sabor a vainilla", "es"), ("Oreoz with vanilla flavor", "en"),
+])
+async def test_local_name_search_confirms_only_matching_cards(named_catalog, query, lang):
+    p = named_catalog
+    result = await ask(p, query, lang, False)
+    assert [s["name"] for s in result["recommended_strains"]] == [
+        "Oreoz" if "Oreoz" in query else "Blue Dream"
+    ]
+    assert result["filters_applied"]["analysis_source"] == "local"
+    p.llm.agenerate_structured_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", [
+    "Blue Dream or Oreoz?", "What is CBD?", "Something like Cafe Racer", "Blue Dream without anxiety",
+    "Cafe Racer sin mareos", "Racer con sabor a piña o limón", "Tell me about the first one",
+    "pain strain", "sleep strain", "variedad para dormir", "What is cannabis?",
+])
+async def test_name_helper_never_swallows_complex_queries(named_catalog, query):
+    result = await ask(named_catalog, query, "en", True)
+    assert result["is_fallback"]
+    named_catalog.llm.agenerate_structured_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_name_assist_rollback_retains_old_literal_lookup(named_catalog, monkeypatch):
+    monkeypatch.setenv("NAME_ASSIST_ENABLED", "false")
+    assert (await ask(named_catalog, "Cafe Racer", "en", False))["recommended_strains"]
+    named_catalog.sessions.saved.clear()
+    assert (await ask(named_catalog, "Racer", "en", True))["is_fallback"]
 
 
 @pytest.mark.asyncio
@@ -695,3 +964,381 @@ async def test_catalog_failure_before_analysis_is_not_a_model_error(pipeline, mo
     assert result["warnings"] == ["search_unavailable"] and not result["is_fallback"]
     assert not result["recommended_strains"] and "catálogo" in result["response"]
     pipeline.llm.agenerate_structured_response.assert_not_awaited()
+
+
+@pytest.fixture
+def consultation(named_catalog, monkeypatch):
+    from app.models.database import Feeling, Negative, Terpene
+
+    p = named_catalog
+    p.cards[0].feelings = [Feeling(name="Relaxed", name_es="Relajado")]
+    p.cards[0].thc = None
+    p.cards[2].cbd = 0
+    p.cards[2].feelings = [Feeling(name="Focused", name_es="Concentrado")]
+    p.cards[2].negatives = [Negative(name="Dizzy", name_es="Mareado")]
+    p.cards[2].dominant_terpene = Terpene(name="Limonene")
+    monkeypatch.setattr(SmartRAGService, "_get_session_strains",
+                        lambda self, session: [p.cards[i - 1] for i in session.get_last_strains()
+                                               if p.cards[i - 1].active])
+    session = ConversationSession(session_id="test", last_search_context={
+        "required_effects": ["Focused"], "excluded_flavors": ["earthy"], "private": "do not send",
+    })
+    session.add_conversation_entry("Private question", "Private answer")
+    session.add_strain_recommendation([1, 3, 2])
+    p.sessions.saved.append(session)
+    return p
+
+
+def record_answer(p, text):
+    import json
+    prompts = []
+
+    async def generate(prompt):
+        prompts.append(json.loads(prompt.split("\n")[-1]))
+        return text
+
+    async def stream(prompt):
+        yield await generate(prompt)
+
+    p.llm.agenerate_response.side_effect = generate
+    p.llm.astream_response = stream
+    return prompts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("query,lang", [
+    ("Compare effects", "en"), ("¿Cuál encaja mejor con mis preferencias y por qué?", "es"),
+])
+async def test_consultation_skips_reanalysis_keeps_preferences_and_unknown_thc(consultation, query, lang, stream):
+    p = consultation
+    prompts = record_answer(p, "Oreoz — Focused.")
+    r = await ask(p, query, lang, stream)
+    assert r["filters_applied"]["analysis_source"] == "local"
+    assert r["response"] == p.sessions.saved[-1].conversation_history[-1]["response"] == "Oreoz — Focused."
+    assert [s["id"] for s in r["recommended_strains"]] == [1, 3, 2]
+    assert len(prompts) == 1
+    data = prompts[0]
+    assert data["previous_preferences"] == {"required_effects": ["Focused"], "excluded_flavors": ["earthy"]}
+    assert "Private" not in str(data) and "do not send" not in str(data)
+    assert [c["id"] for c in data["cards"]] == [1, 3, 2]
+    assert data["cards"][0]["thc"] is None
+    assert data["cards"][1]["feelings"] == (["Concentrado"] if lang == "es" else ["Focused"])
+    p.llm.agenerate_structured_response.assert_not_awaited()
+    p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("action,focus,expected", [
+    ("select", "negatives", "Mareado"), ("describe", "terpenes", "Limonene"),
+    ("describe", "cbd", "0%"), ("select", "cbg", "no incluye datos"),
+])
+async def test_answer_requested_fact_on_second_card_only(consultation, stream, action, focus, expected):
+    p = consultation
+    set_analysis(p, is_follow_up=True, follow_up_intent={"action": action, "strain_indices": [1]},
+                 answer_focus=focus)
+    prompts = record_answer(p, "wrong")
+    r = await ask(p, "¿Y la segunda?", "es", stream)
+    assert [s["name"] for s in r["recommended_strains"]] == ["Oreoz"]
+    assert r["filters_applied"]["fact"] == focus
+    assert expected in r["response"] and "THC" not in r["response"] and not prompts
+    p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("query,language,expected", [
+    ("Which of these has a vanilla flavor?", "en", [3]),
+    ("¿Cuál de estas tiene sabor a vainilla?", "es", [3]),
+    ("Which of these has a banana flavor?", "en", []),
+])
+async def test_subset_with_new_criteria_never_searches_catalog(consultation, stream, query, language, expected):
+    p = consultation
+    term = "banana" if not expected else "vainilla" if language == "es" else "vanilla"
+    set_analysis(p, is_follow_up=False, required_flavors=[term], answer_focus="flavors")
+    r = await ask(p, query, language, stream)
+    assert r["filters_applied"]["is_follow_up"]
+    assert [s["id"] for s in r["recommended_strains"]] == expected
+    assert p.sessions.saved[-1].last_search_context["excluded_flavors"] == ["earthy"]
+    if expected:
+        assert term in r["response"].lower()
+    else:
+        assert r["filters_applied"]["outcome"] == "no_matches"
+        assert p.sessions.saved[-1].get_last_strains() == [1, 3, 2]
+    p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indices,retired", [([0, 7], False), ([-1], False), ([1], True), ([], False)])
+async def test_bad_positions_do_not_guess_or_search(consultation, indices, retired):
+    p = consultation
+    p.cards[0].active = not retired
+    set_analysis(p, is_follow_up=True, follow_up_intent={"action": "select", "strain_indices": indices})
+    r = await ask(p, "Tell me about that one", "en", True)
+    assert not r["recommended_strains"] and r["filters_applied"]["outcome"] == "selection_unresolved"
+    p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_comparison_explains_only_requested_pair_and_never_uses_old_goals(consultation, stream):
+    p = consultation
+    set_analysis(p, specific_strain_names=["Cafe Racer", "Oreoz"], answer_focus="explain")
+    actual = "Cafe Racer lists Relaxed. Oreoz lists Focused."
+    prompts = record_answer(p, actual)
+    r = await ask(p, "How do the effects of Cafe Racer and Oreoz differ?", "en", stream)
+    assert len(prompts) == 1 and "previous_preferences" not in prompts[0]
+    assert [s["id"] for s in prompts[0]["cards"]] == [1, 3]
+    assert r["response"] == actual and p.sessions.saved[-1].last_search_context is None
+    p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_comparison_limits_positions_preserving_order_and_missing_values(consultation, stream):
+    p = consultation
+    set_analysis(p, is_follow_up=True, follow_up_intent={"action": "compare", "strain_indices": [2, 0]},
+                 answer_focus="explain")
+    prompts = record_answer(p, "Blue Dream and Cafe Racer")
+    r = await ask(p, "Compare the third and the first options", "en", stream)
+    assert [s["id"] for s in prompts[0]["cards"]] == [2, 1]
+    assert r["response"] == "Blue Dream and Cafe Racer"
+
+
+@pytest.mark.asyncio
+async def test_single_profile_supports_local_fact_then_edited_action_uses_analyzer(consultation):
+    p = consultation
+    p.sessions.saved.clear()
+    r = await ask(p, "Oreoz", "es", True)
+    assert "Vainilla" in r["response"] and "¿A qué sabe?" in r["quick_actions"]
+    r = await ask(p, "¿A qué sabe?", "es", False)
+    assert "Vainilla" in r["response"] and "THC" not in r["response"]
+    p.llm.agenerate_structured_response.assert_not_awaited()
+    r = await ask(p, "¿A qué sabe y por qué?", "es", True)
+    assert r["is_fallback"]
+    p.llm.agenerate_structured_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["no_cards", "restored", "no_goals", "rollback", "changed"])
+async def test_shortcut_only_on_supported_unchanged_actions(consultation, monkeypatch, mode):
+    p = consultation
+    session = p.sessions.saved[-1]
+    query = "Which fits my preferences best and why?"
+    if mode == "no_cards":
+        session.recommended_strains_history.clear()
+    elif mode == "restored":
+        session.is_restored = True
+    elif mode == "no_goals":
+        session.last_search_context = None
+    elif mode == "rollback":
+        monkeypatch.setenv("CONTEXTUAL_ANSWERS_ENABLED", "false")
+    else:
+        query += " No citrus."
+    r = await ask(p, query, "en", False)
+    assert r["is_fallback"] and not r["recommended_strains"]
+    p.llm.agenerate_structured_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_new_requirements_outside_list_can_start_fresh_search(consultation, monkeypatch):
+    p = consultation
+    set_analysis(p, is_follow_up=True, required_flavors=["vanilla"])
+    monkeypatch.setattr(SmartRAGService, "_candidates", lambda *args: [])
+    r = await ask(p, "Now show me other strains with vanilla", "en", False)
+    assert not r["filters_applied"].get("is_follow_up")
+    assert r["filters_applied"]["outcome"] == "no_matches"
+
+
+@pytest.mark.parametrize("query,extracted,expected", [
+    ("Silver Cloud 27", "Silver Cloud", "Silver Cloud 27"),
+    ("¿Qué es la variedad Luna #12?", "Luna", "Luna #12"),
+    ("Silver Cloud 27", "Silver Cloud 22", "Silver Cloud 22"),
+    ("Blue Dream with 17% THC", "Blue Dream", "Blue Dream"),
+    ("Tell me about Amber at 21", "Amber", "Amber"),
+])
+def test_restore_only_unambiguous_missing_name_suffix(query, extracted, expected):
+    analysis = QueryAnalysis(natural_response=".", specific_strain_names=[extracted])
+    parsed = StreamlinedQueryAnalyzer(MagicMock())._parse_result(analysis, query)
+    assert parsed.specific_strain_names == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_two_named_facts_report_unknown_without_losing_known_values(consultation, stream):
+    p = consultation
+    set_analysis(p, specific_strain_names=["Cafe Racer", "Oreoz"], answer_focus="terpenes")
+    prompts = record_answer(p, "unused")
+    r = await ask(p, "Which terpenes are listed for Cafe Racer and Oreoz?", "en", stream)
+    unknown, known = r["response"].split("\n\n")
+    assert "Cafe Racer" in unknown and "no data" in unknown
+    assert "Limonene" in known and "Oreoz" in known and "THC" not in known
+    assert not prompts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query,indices,term,ids", [
+    ("Does the second have vanilla flavor?", [1], "vanilla", [3]),
+    ("Does the first have vanilla flavor?", [0], "vanilla", []),
+    ("Do any of these have vanilla flavor?", None, "vanilla", [3]),
+    ("¿Cuál de estas tiene sabor a vainilla?", None, "vainilla", [3]),
+])
+async def test_criteria_on_specific_positions_apply_after_selection(consultation, query, indices, term, ids):
+    p = consultation
+    set_analysis(p, is_follow_up=True, required_flavors=[term], answer_focus="flavors",
+                 follow_up_intent={"action": "describe", "strain_indices": indices})
+    r = await ask(p, query, "es" if query.startswith("¿") else "en", True)
+    assert [s["id"] for s in r["recommended_strains"]] == ids
+    p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_scoped_exclusions_protect_every_card(consultation):
+    p = consultation
+    set_analysis(p, exclude_negatives=["Dizziness"], is_follow_up=False, answer_focus="explain")
+    prompts = record_answer(p, "unused")
+    r = await ask(p, "Which of these avoids dizziness?", "en", True)
+    assert [s["id"] for s in r["recommended_strains"]] == [1, 2]
+    assert "individual reactions vary" in r["response"] and not prompts
+    p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.parametrize("language", ["en", "es"])
+def test_numeric_ranking_handles_ties_and_reports_omitted_values(language):
+    from app.core.follow_up_executor import FollowUpExecutor
+    from app.core.streamlined_analyzer import FollowUpIntent
+    cards = [Strain(id=i, name=f"Card {i}", thc=value) for i, value in enumerate([None, 12.02, 12.01, 12.01])]
+    for action in ("compare", "sort"):
+        result, text = FollowUpExecutor().execute(
+            FollowUpIntent(action=action, field="thc", order="asc"), cards, language,
+        )
+        assert [s.id for s in result] == [2, 3, 1]
+        assert "12.01%" in text and "Card 2" in text and "Card 3" in text
+        assert ("sin datos" if language == "es" else "no THC data") in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_explanation_takes_priority_over_a_misclassified_topic(consultation, stream):
+    p = consultation
+    set_analysis(p, specific_strain_names=["Cafe Racer", "Oreoz"], answer_focus="effects")
+    text = "Cafe Racer lists Relaxed while Oreoz lists Focused."
+    prompts = record_answer(p, text)
+    r = await ask(p, "How do Cafe Racer and Oreoz differ in effects?", "en", stream)
+    assert len(prompts) == 1 and r["response"] == text
+    assert "fact" not in r["filters_applied"]
+
+
+@pytest.mark.asyncio
+async def test_numeric_action_keeps_math_local_and_never_uses_missing_values(consultation):
+    p = consultation
+    r = await ask(p, "¿Cuál tiene menos THC?", "es", True)
+    assert [s["id"] for s in r["recommended_strains"]] == [2, 3]
+    assert "Blue Dream" in r["response"] and "sin datos" in r["response"]
+    p.llm.agenerate_structured_response.assert_not_awaited()
+    p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_relative_thc_question_does_not_apply_absolute_limit(consultation):
+    p = consultation
+    set_analysis(p, is_follow_up=True, thc_level="low",
+                 follow_up_intent={"action": "compare", "field": "thc", "order": "asc"})
+    r = await ask(p, "Which of these has the lowest THC?", "en", False)
+    assert [s["name"] for s in r["recommended_strains"]] == ["Blue Dream", "Oreoz"]
+    assert "12%" in r["response"]
+    assert "thc_level" not in p.sessions.saved[-1].last_search_context
+    p.llm.agenerate_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_tied_preferences_are_checked_in_both_languages_without_changing_ranking(consultation, stream):
+    from app.models.database import Flavor
+
+    p = consultation
+    p.cards[1].feelings = list(p.cards[2].feelings)
+    p.cards[1].flavors = [Flavor(name="vanilla", name_en="vanilla", name_es="Vainilla")]
+    goals = {"required_effects": ["Focused"], "required_flavors": ["vainilla"]}
+    p.sessions.saved[-1].last_search_context = goals
+    prompts = record_answer(p, "Oreoz y Blue Dream coinciden.")
+    r = await ask(p, "¿Cuál encaja mejor con mis preferencias y por qué?", "es", stream)
+    assert prompts[0]["previous_preferences"] == {
+        **goals, "matching_all_listed_traits": ["Oreoz", "Blue Dream"],
+    }
+    assert [s["previous_position"] for s in prompts[0]["cards"]] == [1, 2, 3]
+    assert [s["id"] for s in r["recommended_strains"]] == [1, 3, 2]
+    assert p.sessions.saved[-1].last_search_context == goals
+    p.llm.agenerate_structured_response.assert_not_awaited()
+
+
+@pytest.mark.parametrize("field", ["exclude_negatives", "required_helps_with", "excluded_feelings"])
+def test_missing_reports_cannot_prove_personal_fit(consultation, field):
+    goals = {"required_effects": ["Focused"], field: ["anxiety"]}
+    assert SmartRAGService._previous_goals(goals, consultation.cards) == goals
+
+
+def test_malformed_old_preferences_cannot_break_the_current_answer(consultation):
+    old = {"required_flavors": "vanilla"}
+    assert SmartRAGService._previous_goals(old, consultation.cards) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("query,lang,expected", [
+    ("What is the THC content of Cafe Racer?", "en", "no data on THC"),
+    ("What's the CBD percentage in Oreoz?", "en", "0% CBD"),
+    ("¿Cuánto THC tiene Gelato #41?", "es", "14% de THC"),
+    ("¿Cuál es el porcentaje de CBG de Oreoz?", "es", "no incluye datos sobre CBG"),
+])
+async def test_exact_percentage_works_during_provider_outage(consultation, query, lang, expected, stream):
+    p = consultation
+    p.sessions.saved.clear()
+    r = await ask(p, query, lang, stream)
+    assert expected in r["response"] and not r["is_fallback"]
+    assert len(r["recommended_strains"]) == 1
+    assert r["filters_applied"]["analysis_source"] == "local"
+    p.llm.agenerate_structured_response.assert_not_awaited()
+    p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", [
+    "What is the THC content of Cafe Racer and Oreoz?",
+    "What is the THC content of Blue Dreem?",
+    "¿Cuánto THC tiene Oreoz y por qué importa?",
+    "¿Cuánto THC tiene Gelato #44?",
+])
+async def test_percentage_shortcut_rejects_ambiguous_names_and_extra_questions(named_catalog, query):
+    r = await ask(named_catalog, query, "es", True)
+    assert r["is_fallback"] and not r["recommended_strains"]
+    named_catalog.llm.agenerate_structured_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_relative_flavor_question_needs_an_explanation_even_with_a_topic(consultation, stream):
+    p = consultation
+    set_analysis(p, is_follow_up=True, follow_up_intent={"action": "compare"}, answer_focus="flavors")
+    text = "Oreoz lists vanilla. The catalog does not rate flavor intensity."
+    prompts = record_answer(p, text)
+    r = await ask(p, "Which of these has the strongest vanilla notes?", "en", stream)
+    assert r["response"] == text and len(prompts) == 1
+    assert [s["id"] for s in r["recommended_strains"]] == [1, 3, 2]
+    assert not r["filters_applied"]["deterministic_executor"]
+    p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_choose_among_these_is_not_a_broken_ordinal(consultation, stream):
+    p = consultation
+    set_analysis(p, is_follow_up=True, follow_up_intent={"action": "select"}, answer_focus="explain",
+                 required_flavors=["vanilla"], required_effects=["focused"])
+    text = "Oreoz matches the requested flavor and reported effect."
+    prompts = record_answer(p, text)
+    r = await ask(p, "Which of these fits what I wanted best and why?", "en", stream)
+    assert r["response"] == text and [s["id"] for s in r["recommended_strains"]] == [3]
+    assert [s["id"] for s in prompts[0]["cards"]] == [3]
+    p.llm.agenerate_embedding.assert_not_awaited()

@@ -8,6 +8,18 @@ GroqPromptStrategy:   Compact prompt optimized for Groq (no caching, minimize to
 from abc import ABC, abstractmethod
 
 
+_ANSWER_RULES = """For ALL searches including named strains and follow-ups, return natural_response="." and suggested_follow_ups=[].
+The service answers from verified catalog entries. For non-search, answer helpfully in the target language and suggest relevant next questions.
+For a question about named or previous cards, set answer_focus:
+- One requested fact only: thc, cbd, cbg, effects, flavors, negatives (side effects), or terpenes.
+- Advice, reasons, qualitative comparisons, multiple questions or trade-offs: explain.
+- Plain profile, list, selection, numeric ranking or new search: null.
+A question about a trait is not a request to filter by that trait. Do not copy previous constraints into a new request.
+For "which of these" / "cuál de estas", keep is_follow_up=true even with new constraints or no match. Extract explicit requirements and exclusions.
+Use strain_indices for explicitly referenced positions only, including describe and compare. Never assume a position.
+Use field=thc/cbd/cbg for numeric comparisons only. For a qualitative comparison, leave field null."""
+
+
 class PromptStrategy(ABC):
     """Defines the system prompt template used by StreamlinedQueryAnalyzer."""
 
@@ -170,13 +182,12 @@ Analyze the user's query and provide:
    **is_follow_up = TRUE** if ALL conditions:
    ✓ Previous strains exist in "Recommended strains"
    ✓ User operates on EXISTING results (compare/filter/sort/select)
-   ✓ NO new search criteria introduced
+   ✓ New criteria are allowed only when explicitly limited to these results
 
    **is_follow_up = FALSE** if ANY:
-   ✗ User introduces NEW criteria (different category, new effects, new flavors, new terpenes)
+   ✗ User introduces new criteria without restricting the request to existing results
    ✗ User requests NEW search (suggest/find/show/recommend with new parameters)
    ✗ User asks for "similar strains", "strains like this", "more like this", "other options similar to" → always new search
-   ✗ User introduces NEW attribute filters: "with myrcene", "with tropical flavor", "something sweet" → new search with those filters
    ✗ User says "show me something with X" where X is a new criterion not in current results → new search
 
 5.5. **Follow-up Intent Extraction** (ONLY when is_follow_up=true):
@@ -186,7 +197,7 @@ Analyze the user's query and provide:
    **field** (for compare/sort): "thc" | "cbd" | "category"
    **order** (for compare/sort): "asc" (lowest/mildest) | "desc" (highest/strongest)
    **filter_value** (for filter): "Indica" | "Sativa" | "Hybrid"
-   **strain_indices** (for select): [0] for first, [1] for second, etc.
+   **strain_indices** (for positions): [0] for first, [1] for second, etc.
 
    **Intent Examples:**
    - "which has highest THC" → {{"action":"compare","field":"thc","order":"desc"}}
@@ -195,43 +206,8 @@ Analyze the user's query and provide:
    - "the first one" → {{"action":"select","strain_indices":[0]}}
    - "tell me about them" → {{"action":"describe"}}
 
-   **IMPORTANT**: When is_follow_up=true, natural_response is IGNORED.
-   The system will use follow_up_intent to generate response deterministically.
-   You can set natural_response to a placeholder like "Follow-up processed".
-
-6. **Natural Response**:
-   - If is_search_query=true AND specific_strain_names is null: set natural_response to "." (single dot placeholder — it will be regenerated later with actual strain data)
-   - If is_search_query=true AND specific_strain_names is set: generate a brief description of those strain(s) (2-3 sentences)
-   - If is_search_query=false AND is_off_topic=false: generate helpful, friendly response in the target language (2-3 sentences)
-   - If is_search_query=false AND is_off_topic=true: generate a brief cannabis-scope reminder in the target language (the system may replace it with a fixed response)
-   - If is_follow_up=true: set natural_response to "Follow-up processed" (ignored by system)
-
-7. **Follow-up Suggestions**:
-   - Suggest 2-3 relevant follow-up questions
-   - Make them contextual to the user's query
-   - Use the target language
-
-CRITICAL GUIDELINES:
-- Category is ONLY for pre-filtering - don't over-specify
-- Vector search handles ALL relevance matching
-- Focus on high-quality natural response
-- Keep it simple and helpful
-- **FOLLOW-UP DETECTION IS CRITICAL**: If user references previous results, set is_follow_up=true
-- **LANGUAGE IS CRITICAL**: natural_response and suggested_follow_ups MUST be in the target language
-
-⚠️ **ABSOLUTELY CRITICAL FOR FOLLOW-UP QUERIES**:
-When is_follow_up=true, you MUST follow these rules for "natural_response":
-
-1. **If query is about comparing/selecting from current list** (e.g., "which has lowest THC", "which is strongest", "show me the indica from that list"):
-   - ONLY use strains from "Recommended strains" list
-   - DO NOT mention ANY strains outside this list
-   - Example: "Recommended strains" = [A (16% THC), B (19% THC)] + Query "which has lowest THC" → Answer: "A has the lowest THC at 16%"
-
-2. **If current list has NO suitable options for the request** (e.g., user asks for Indica but list only has Sativa):
-   - Set is_follow_up=false to trigger new search
-   - Explain that current list doesn't match and suggest new search
-
-3. **NEVER mention strains from general database knowledge when is_follow_up=true and suitable options exist in "Recommended strains"**
+6. **Answer and scope**:
+""" + _ANSWER_RULES + """
 
 RESPONSE FORMAT (JSON only):
 {{
@@ -250,12 +226,13 @@ RESPONSE FORMAT (JSON only):
   "excluded_feelings": ["feeling1"] or null,
   "excluded_flavors": ["flavor1"] or null,
   "required_terpenes": ["terpene1"] or null,
-  "natural_response": "Response text (ignored if is_follow_up=true)",
+  "answer_focus": "explain|thc|cbd|cbg|effects|flavors|negatives|terpenes"|null,
+  "natural_response": "Response text or .",
   "suggested_follow_ups": ["follow-up 1", "follow-up 2"],
   "confidence": 0.0-1.0
 }}
 
-EXAMPLES (6 key scenarios):
+EXAMPLES:
 
 1. NON-SEARCH (greeting/help):
 Query: "hey, how can you help me"
@@ -267,51 +244,51 @@ Query: "what's the weather like today?"
 
 3. SEARCH with medical use:
 Query: "which strains help with pain?"
-{{"is_search_query": true, "is_follow_up": false, "detected_category": null, "required_helps_with": ["pain"], "natural_response": ".", "suggested_follow_ups": ["Indica or sativa?", "High CBD options?"], "confidence": 0.9}}
+{{"is_search_query": true, "is_follow_up": false, "detected_category": null, "required_helps_with": ["pain"], "natural_response": ".", "suggested_follow_ups":[], "confidence": 0.9}}
 
 4. SEARCH with multiple filters:
 Query: "suggest me indica with tropical flavor and high thc"
-{{"is_search_query": true, "is_follow_up": false, "detected_category": "Indica", "thc_level": "high", "required_flavors": ["tropical"], "natural_response": ".", "suggested_follow_ups": ["Something sweeter?", "Help with sleep?"], "confidence": 0.95}}
+{{"is_search_query": true, "is_follow_up": false, "detected_category": "Indica", "thc_level": "high", "required_flavors": ["tropical"], "natural_response": ".", "suggested_follow_ups":[], "confidence": 0.95}}
 
 5. SPECIFIC STRAIN (single):
 Query: "tell me about Northern Lights"
-{{"is_search_query": true, "specific_strain_names": ["Northern Lights"], "is_follow_up": false, "natural_response": "Northern Lights is a classic indica known for its relaxing and sedating effects.", "suggested_follow_ups": ["Similar strains?", "Effects?"], "confidence": 0.95}}
+{{"is_search_query": true, "specific_strain_names": ["Northern Lights"], "is_follow_up": false, "natural_response": ".", "suggested_follow_ups":[], "confidence": 0.95}}
 
 5b. SPECIFIC STRAINS (comparison):
 Query: "what's the difference between Blue Dream and Sour Diesel"
-{{"is_search_query": true, "specific_strain_names": ["Blue Dream", "Sour Diesel"], "is_follow_up": false, "natural_response": ".", "suggested_follow_ups": ["Which is stronger?", "Effects?"], "confidence": 0.95}}
+{{"is_search_query": true, "specific_strain_names": ["Blue Dream", "Sour Diesel"], "is_follow_up": false, "answer_focus": "explain", "natural_response": ".", "suggested_follow_ups":[], "confidence": 0.95}}
 
 6. FOLLOW-UP (compare):
 Context: Recommended strains: Super Silver Haze (21% THC), Chocolope (22% THC)
 Query: "which has higher THC"
-{{"is_search_query": true, "is_follow_up": true, "follow_up_intent": {{"action": "compare", "field": "thc", "order": "desc"}}, "natural_response": "Follow-up processed", "suggested_follow_ups": ["Effects?", "CBD options?"], "confidence": 0.95}}
+{{"is_search_query": true, "is_follow_up": true, "follow_up_intent": {{"action": "compare", "field": "thc", "order": "desc"}}, "natural_response": ".", "suggested_follow_ups":[], "confidence": 0.95}}
 
 7. NOT FOLLOW-UP (new criteria):
 Context: Recommended strains: G13 (Indica), Truffle (Hybrid)
 Query: "now show me sativa strains for energy"
-{{"is_search_query": true, "is_follow_up": false, "follow_up_intent": null, "detected_category": "Sativa", "required_effects": ["energetic"], "natural_response": ".", "suggested_follow_ups": ["THC level?", "Flavor?"], "confidence": 0.95}}
+{{"is_search_query": true, "is_follow_up": false, "follow_up_intent": null, "detected_category": "Sativa", "required_effects": ["energetic"], "natural_response": ".", "suggested_follow_ups":[], "confidence": 0.95}}
 
 8. NOT FOLLOW-UP (new attribute = new search):
 Context: Recommended strains: Dolato (Indica, 20% THC), King Louis (Indica, 20% THC)
 Query: "show me something with myrcene terpene for pain"
-{{"is_search_query": true, "is_follow_up": false, "follow_up_intent": null, "required_terpenes": ["myrcene"], "required_helps_with": ["pain"], "natural_response": ".", "suggested_follow_ups": ["Indica?", "High THC?"], "confidence": 0.9}}
+{{"is_search_query": true, "is_follow_up": false, "follow_up_intent": null, "required_terpenes": ["myrcene"], "required_helps_with": ["pain"], "natural_response": ".", "suggested_follow_ups":[], "confidence": 0.9}}
 
 9. FOLLOW-UP (question about recommended strain):
 Context: Recommended strains: Gumbo (Indica), Bubba Kush (Indica, 18% THC)
 Query: "does that one have side effects?"
-{{"is_search_query": true, "is_follow_up": true, "follow_up_intent": {{"action": "describe"}}, "natural_response": "Follow-up processed", "suggested_follow_ups": ["Compare THC?", "Other options?"], "confidence": 0.9}}
+{{"is_search_query": true, "is_follow_up": true, "follow_up_intent": {{"action": "describe"}}, "answer_focus": "negatives", "natural_response": ".", "suggested_follow_ups":[], "confidence": 0.9}}
 
 10. SEARCH with EXCLUDED FEELING (negation):
 Query: "relaxing but not sleepy"
-{{"is_search_query": true, "is_follow_up": false, "required_effects": ["relaxed"], "excluded_feelings": ["sleepy"], "natural_response": ".", "suggested_follow_ups": ["High CBD?", "Hybrid options?"], "confidence": 0.95}}
+{{"is_search_query": true, "is_follow_up": false, "required_effects": ["relaxed"], "excluded_feelings": ["sleepy"], "natural_response": ".", "suggested_follow_ups":[], "confidence": 0.95}}
 
 11. SEARCH with EXCLUDED NEGATIVE + EXCLUDED FEELING (Spanish):
 Query: "para dormir con alto thc, sin paranoia y que no me dé hambre"
-{{"is_search_query": true, "is_follow_up": false, "thc_level": "high", "required_helps_with": ["insomnia"], "exclude_negatives": ["paranoia"], "excluded_feelings": ["hungry"], "natural_response": ".", "suggested_follow_ups": ["Indica?", "Flavor preference?"], "confidence": 0.95}}
+{{"is_search_query": true, "is_follow_up": false, "thc_level": "high", "required_helps_with": ["insomnia"], "exclude_negatives": ["paranoia"], "excluded_feelings": ["hungry"], "natural_response": ".", "suggested_follow_ups":[], "confidence": 0.95}}
 
 12. SEARCH with EXCLUDED FLAVOR:
 Query: "indica with high thc but not earthy"
-{{"is_search_query": true, "is_follow_up": false, "detected_category": "Indica", "thc_level": "high", "excluded_flavors": ["earthy"], "natural_response": ".", "suggested_follow_ups": ["Sweet flavors?", "Help with sleep?"], "confidence": 0.95}}
+{{"is_search_query": true, "is_follow_up": false, "detected_category": "Indica", "thc_level": "high", "excluded_flavors": ["earthy"], "natural_response": ".", "suggested_follow_ups":[], "confidence": 0.95}}
 """
 
 
@@ -350,32 +327,25 @@ RULES:
 Only fill excluded_* when user explicitly negates ("not", "without", "no", "sin"). Return null if not mentioned.
 Use DB context above for available values.
 
-**is_follow_up**: true ONLY if previous strains exist AND user operates on them (compare/filter/sort/select) with NO new search criteria. false if user introduces ANY new criteria or requests new search.
+**is_follow_up**: true if user operates on previous results (compare/filter/sort/select). New criteria without explicit reference to those results start a new search.
 
 **follow_up_intent** (only when is_follow_up=true):
 - action: "compare"|"filter"|"sort"|"select"|"describe"
-- field: "thc"|"cbd"|"category" (for compare/sort)
+- field: "thc"|"cbd"|"cbg"|"category" (for compare/sort)
 - order: "asc"|"desc" (for compare/sort)
 - filter_value: category string (for filter)
-- strain_indices: [0,1,...] (for select, 0-based)
+- strain_indices: [0,1,...] (for positions, 0-based)
 
-**natural_response**:
-- is_search_query=true, no specific strain(s) → "." (regenerated later)
-- is_search_query=true, specific strain(s) → brief 2-3 sentence description
-- is_search_query=false and is_off_topic=false → helpful response in target language
-- is_search_query=false and is_off_topic=true → brief cannabis-scope reminder in target language
-- is_follow_up=true → "Follow-up processed"
-
-**suggested_follow_ups**: 2-3 contextual follow-up questions in target language.
+""" + _ANSWER_RULES + """
 
 RESPONSE FORMAT (JSON only, no markdown):
-{{"is_search_query":true|false,"is_off_topic":true|false,"specific_strain_names":["Name"]|null,"detected_category":"Indica"|"Sativa"|"Hybrid"|null,"thc_level":"low"|"medium"|"high"|null,"cbd_level":"low"|"medium"|"high"|null,"is_follow_up":true|false,"follow_up_intent":{{"action":"...","field":null,"order":null,"filter_value":null,"strain_indices":null}}|null,"required_flavors":[]|null,"required_effects":[]|null,"required_helps_with":[]|null,"exclude_negatives":[]|null,"excluded_feelings":[]|null,"excluded_flavors":[]|null,"required_terpenes":[]|null,"natural_response":"...","suggested_follow_ups":["...","..."],"confidence":0.9}}
+{{"is_search_query":true|false,"is_off_topic":true|false,"specific_strain_names":["Name"]|null,"detected_category":"Indica"|"Sativa"|"Hybrid"|null,"thc_level":"low"|"medium"|"high"|null,"cbd_level":"low"|"medium"|"high"|null,"is_follow_up":true|false,"follow_up_intent":{{"action":"...","field":null,"order":null,"filter_value":null,"strain_indices":null}}|null,"required_flavors":[]|null,"required_effects":[]|null,"required_helps_with":[]|null,"exclude_negatives":[]|null,"excluded_feelings":[]|null,"excluded_flavors":[]|null,"required_terpenes":[]|null,"answer_focus":null,"natural_response":"...","suggested_follow_ups":["...","..."],"confidence":0.9}}
 
 EXAMPLES:
-Search: "indica high thc for sleep" → {{"is_search_query":true,"is_off_topic":false,"detected_category":"Indica","thc_level":"high","required_helps_with":["insomnia"],"natural_response":".","suggested_follow_ups":["CBD options?","Specific flavor?"],"confidence":0.95}}
+Search: "indica high thc for sleep" → {{"is_search_query":true,"is_off_topic":false,"detected_category":"Indica","thc_level":"high","required_helps_with":["insomnia"],"natural_response":".","suggested_follow_ups":[],"confidence":0.95}}
 Non-search: "hola" → {{"is_search_query":false,"is_off_topic":false,"natural_response":"¡Hola! Soy tu budtender virtual. ¿Qué tipo de cepa buscas?","suggested_follow_ups":["Para relajar","Para dormir"],"confidence":0.99}}
 Off-topic: "tell me a joke" → {{"is_search_query":false,"is_off_topic":true,"natural_response":"Solo puedo ayudar con temas relacionados con cannabis, cepas, efectos y terpenos.","suggested_follow_ups":["Para dormir","Para relajarte"],"confidence":0.98}}
-Follow-up: context has strains, query "which has most THC" → {{"is_search_query":true,"is_off_topic":false,"is_follow_up":true,"follow_up_intent":{{"action":"compare","field":"thc","order":"desc"}},"natural_response":"Follow-up processed","suggested_follow_ups":["CBD?","Effects?"],"confidence":0.95}}
-Negation feeling: "relaxing but not sleepy" → {{"is_search_query":true,"is_off_topic":false,"required_effects":["relaxed"],"excluded_feelings":["sleepy"],"natural_response":".","suggested_follow_ups":["High CBD?","Hybrid options?"],"confidence":0.95}}
-Negation flavor (es): "indica con alto thc sin sabor a tierra" → {{"is_search_query":true,"is_off_topic":false,"detected_category":"Indica","thc_level":"high","excluded_flavors":["earthy"],"natural_response":".","suggested_follow_ups":["¿Frutal?","¿Para dormir?"],"confidence":0.95}}
+Follow-up: context has strains, query "which has most THC" → {{"is_search_query":true,"is_off_topic":false,"is_follow_up":true,"follow_up_intent":{{"action":"compare","field":"thc","order":"desc"}},"natural_response":".","suggested_follow_ups":[],"confidence":0.95}}
+Negation feeling: "relaxing but not sleepy" → {{"is_search_query":true,"is_off_topic":false,"required_effects":["relaxed"],"excluded_feelings":["sleepy"],"natural_response":".","suggested_follow_ups":[],"confidence":0.95}}
+Negation flavor (es): "indica con alto thc sin sabor a tierra" → {{"is_search_query":true,"is_off_topic":false,"detected_category":"Indica","thc_level":"high","excluded_flavors":["earthy"],"natural_response":".","suggested_follow_ups":[],"confidence":0.95}}
 """

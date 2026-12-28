@@ -107,3 +107,21 @@ def test_terpene_attribute_filter_checks_dominant_and_other_relations(monkeypatc
     assert [strain.id for strain in filtered] == [1, 3]
     assert fake_db.joined_keys == ["dominant_terpene", "other_terpenes"]
     assert filter_params["terpenes"] == ["Myrcene"]
+
+
+def test_taxonomy_snapshots_only_reused_within_a_single_turn():
+    from unittest.mock import MagicMock
+    from app.core.taxonomy_cache import TaxonomyCache
+
+    redis = MagicMock()
+    redis.get.side_effect = ['{"flavors":["vanilla"]}', '{"flavors":["vainilla"]}',
+                             '{"flavors":["pear"]}', '{"flavors":["melon"]}', '{"flavors":["apple"]}']
+    cache = TaxonomyCache(MagicMock(), redis, request_scoped=True)
+    for _ in range(3):
+        assert cache.get_taxonomy("en")["flavors"] == ["vanilla"]
+        assert cache.get_taxonomy("es")["flavors"] == ["vainilla"]
+    assert redis.get.call_count == 2
+    assert TaxonomyCache(MagicMock(), redis, request_scoped=True).get_taxonomy("en")["flavors"] == ["pear"]
+    shared = TaxonomyCache(MagicMock(), redis)
+    assert shared.get_taxonomy("en")["flavors"] == ["melon"]
+    assert shared.get_taxonomy("en")["flavors"] == ["apple"]

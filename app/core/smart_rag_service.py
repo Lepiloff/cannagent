@@ -34,6 +34,13 @@ from app.core.category_filter import FilterFactory
 from app.core.vector_search_service import VectorSearchService
 from app.core.cached_embedding import CachedEmbeddingProvider
 from app.core.cached_analyzer import CachedQueryAnalyzer
+from app.core.consultation import (
+    action_analysis, action_choices, answer_facts, named_percentage, profile, response_focus,
+)
+from app.core.strain_names import (
+    confirmation, criterion_message, name_clarification, name_request, shared_prefix, suggestions,
+)
+from app.core.taxonomy_aliases import canonical_taxonomy_name
 from app.core.metrics import ANALYSIS_RESULTS, CHAT_ATTEMPTS, TurnTimings, record_output_leakage
 
 # Deterministic Follow-up Executor (FIX-001)
@@ -91,6 +98,16 @@ _PRESET_EFFECTS = {
 _ALTERNATIVE = re.compile(r"\b(?:or|either|o|u|cualquiera)\b|/", re.I)
 _CONJUNCTION = re.compile(r"\b(?:and|both|y|e|ambos|ambas)\b|[+&]", re.I)
 _EXCLUSION = re.compile(r"\b(?:without|avoid|avoiding|no|not|sin|evitar|evitando)\b", re.I)
+_LIST_SCOPE = re.compile(
+    r"\b(?:from (?:that|this|the previous) list|(?:which(?: ones?)?|(?:do|does|are|is) any) of (?:those|these|them)|"
+    r"among (?:these|those|them)|de (?:esa|esta|la anterior) lista|"
+    r"(?:cu[aá]l(?:es)?|algun[oa]s?) de (?:estas|esas|ellos|ellas|estos|esos)|entre (?:estas|esas|ellas|ellos))\b",
+    re.I,
+)
+_SEARCH_FIELDS = (
+    "detected_category", "thc_level", "cbd_level", "required_effects", "required_helps_with",
+    "required_terpenes", "required_flavors", "exclude_negatives", "excluded_feelings", "excluded_flavors",
+)
 
 
 def _requests_combination(query: str) -> bool:
@@ -120,6 +137,20 @@ class _Turn:
     cards: list
     filters: dict
     generate: bool = False
+
+    def prepare_answer(self, query):
+        if not (self.cards and (self.filters.get("specific_strain_query") or self.filters.get("is_follow_up"))):
+            return
+        if not _enabled("CONTEXTUAL_ANSWERS_ENABLED") or self.filters.get("reason") in {"language_switch", "exact"}:
+            return
+        focus = response_focus(query, self.analysis)
+        if focus == "explain":
+            self.generate = True
+        elif focus:
+            self.generate = False
+            self.filters["fact"] = focus
+        if self.filters.get("is_follow_up"):
+            self.filters["deterministic_executor"] = not self.generate
 
 
 class SmartRAGService:
@@ -166,7 +197,10 @@ class SmartRAGService:
             from app.db.taxonomy_repository import TaxonomyRepository
 
             # Never share the startup SQLAlchemy session across concurrent requests.
-            self.taxonomy_cache = TaxonomyCache(TaxonomyRepository(repository.db), taxonomy_system.cache.redis)
+            self.taxonomy_cache = TaxonomyCache(
+                TaxonomyRepository(repository.db), taxonomy_system.cache.redis,
+                request_scoped=db_executor is not None,
+            )
             context_builder = ContextBuilder(self.taxonomy_cache)
             fuzzy_matcher = create_composite_matcher(repository.db)
             logger.info("Using ContextBuilder and FuzzyMatcher with DB taxonomy")
@@ -180,7 +214,7 @@ class SmartRAGService:
             context_builder=context_builder,
             analysis_provider=registry.get_analysis_provider(),
             response_provider=registry.get_response_provider(),
-            prompt_strategy=registry.get_prompt_strategy(), db_executor=db_executor,
+            prompt_strategy=registry.get_prompt_strategy(), db_executor=db_executor, timings=self._timings,
         )
         self.streamlined_analyzer = CachedQueryAnalyzer(_analyzer, cache_service)
         self.fuzzy_matcher = fuzzy_matcher
@@ -463,10 +497,15 @@ class SmartRAGService:
                                 QueryAnalysis(natural_response="", detected_language=lang, confidence=0), exc
                             )
                             turn.filters["reason"] = "catalog_unavailable"
+                        turn.prepare_answer(query)
                         response = await run_db(
                             service._build_streamlined_response,
                             turn.analysis, turn.cards, session, turn.filters,
                         )
+                        preferences = None
+                        if (turn.generate and turn.filters.get("is_follow_up") and session.last_search_context
+                                and _enabled("CONTEXTUAL_ANSWERS_ENABLED")):
+                            preferences = await run_db(service._previous_goals, session.last_search_context, turn.cards)
                     # No open DB transaction while the browser reads the answer.
                     if turn.cards and turn.analysis.exclude_negatives and _enabled("CARD_SUMMARIES"):
                         # A missing side-effect tag is not evidence that the effect
@@ -495,7 +534,7 @@ class SmartRAGService:
                     if turn.generate:
                         chunks = []
                         with timings.stage("generation"):
-                            async for text in service._generate(query, response, streaming):
+                            async for text in service._generate(query, response, streaming, session, preferences):
                                 if not chunks and streaming:
                                     timings.since_start("first_text")
                                 chunks.append(text)
@@ -506,7 +545,8 @@ class SmartRAGService:
                         timings.since_start("first_text")
                         yield {"type": "response_chunk", "text": response.response}
 
-                    if turn.filters.get("outcome") == "name_unresolved":
+                    session.pending_strain_names = turn.filters.get("name_suggestions", [])
+                    if turn.filters.get("outcome") in {"name_unresolved", "criteria_unconfirmed"}:
                         session.awaiting_strain_name = True
                         session.last_search_context = None
                     elif turn.cards:
@@ -538,10 +578,32 @@ class SmartRAGService:
             logger.info("Chat attempt=%s mode=%s status=%s stages_ms=%s",
                         attempt, mode, status, json.dumps(timings.ms, separators=(",", ":")))
 
-    async def _generate(self, query: str, response: ChatResponse, streaming: bool):
+    @classmethod
+    def _previous_goals(cls, context, cards):
+        """Check the original bilingual tags without changing the displayed ranking."""
+        goals = {k: context[k] for k in _SEARCH_FIELDS if context.get(k)}
+        positive = {"required_effects", "required_flavors", "required_terpenes", "detected_category",
+                    "thc_level", "cbd_level"}
+        # A missing side effect or a reported medical use cannot establish suitability.
+        try:
+            criteria = QueryAnalysis(natural_response=".", **goals)
+        except ValueError:
+            # Older sessions may have a different shape. The current question is still answerable.
+            return {}
+        if goals and goals.keys() <= positive and all(getattr(criteria, k) for k in goals):
+            matches = [s.name.split(" | ")[0] for s in cards if not cls._missing_criterion(s, criteria, "")]
+            if matches:
+                goals["matching_all_listed_traits"] = matches
+        return goals
+
+    async def _generate(self, query: str, response: ChatResponse, streaming: bool, session=None, preferences=None):
         lang = response.language
         cards = response.recommended_strains
         data = self._build_strain_info(cards)
+        if session and response.filters_applied.get("is_follow_up") and _enabled("CONTEXTUAL_ANSWERS_ENABLED"):
+            positions = {sid: index for index, sid in enumerate(session.get_last_strains(), 1)}
+            for item in data:
+                item["previous_position"] = positions.get(item["id"])
         if not _enabled("RESPONSE_ENABLED"):
             response.warnings = ["generation_disabled"]
             yield self._card_summary(cards, lang)
@@ -549,14 +611,14 @@ class SmartRAGService:
         emitted = False
         try:
             if streaming:
-                source = self.streamlined_analyzer.astream_response_only(query, data, lang)
+                source = self.streamlined_analyzer.astream_response_only(query, data, lang, preferences=preferences)
                 async with aclosing(source):
                     async for piece in self._iter_safe_stream_chunks(source, lang, reject_unsafe=True):
                         if piece and (emitted or piece.strip()):
                             emitted = True
                             yield piece
             else:
-                text = await self.streamlined_analyzer.agenerate_response_only(query, data, lang)
+                text = await self.streamlined_analyzer.agenerate_response_only(query, data, lang, preferences=preferences)
                 if text and check_output_leakage(text):
                     record_output_leakage()
                     raise _RejectedOutput()
@@ -588,7 +650,8 @@ class SmartRAGService:
                     values.append(f"{field.upper()} {value}%")
             for key, en, es in (("feelings", "reported effects", "efectos descritos"),
                                 ("flavors", "flavors", "sabores"),
-                                ("negatives", "possible side effects", "posibles efectos adversos")):
+                                ("negatives", "possible side effects", "posibles efectos adversos"),
+                                ("terpenes", "terpenes", "terpenos")):
                 tags = [item.name for item in getattr(card, key)[:3]]
                 if tags:
                     values.append((es if language == "es" else en) + " " + ", ".join(tags))
@@ -626,17 +689,12 @@ class SmartRAGService:
             )
             return _Turn(analysis, [], {"reason": quick.get("reason", "quick_pre_filter")})
 
-        # A first turn consisting of one complete, unambiguous catalog name.
-        if ((not session.conversation_history or session.awaiting_strain_name) and _enabled("EXACT_NAME_LOOKUP")
-                and len(query.split()) <= 6 and query.lower() not in {"indica", "sativa", "hybrid"}):
-            cards = await run_db(self._named_cards, [query.strip()])
-            if cards:
-                analysis = QueryAnalysis(
-                    natural_response="", specific_strain_names=[cards[0].name],
-                    detected_language=lang, confidence=1,
-                )
-                return _Turn(analysis, cards, {"specific_strain_query": True, "reason": "exact",
-                                             "strain_names": analysis.specific_strain_names})
+        if (not switch and (not session.conversation_history or session.awaiting_strain_name)
+                and _enabled("EXACT_NAME_LOOKUP") and len(query.split()) <= 10):
+            with self._timings.stage("name_lookup"):
+                local = await run_db(self._local_name_turn, query, lang, session)
+            if local:
+                return local
 
         effect = self._preset_effect(query, lang, session)
         previous = [] if effect or session.awaiting_strain_name else await run_db(self._get_session_strains, session)
@@ -650,10 +708,17 @@ class SmartRAGService:
 
         if not _enabled("ANALYSIS_ENABLED"):
             return _Turn(QueryAnalysis.unavailable(lang, "disabled"), [], {})
+        contextual = _enabled("CONTEXTUAL_ANSWERS_ENABLED")
+        shortcut = None
+        if (contextual and previous and not session.is_restored and session.conversation_history
+                and [s.id for s in previous] == session.get_last_strains()):
+            shortcut = await run_db(action_analysis, query, previous, lang, bool(session.last_search_context))
         if effect:
             analysis = QueryAnalysis(
                 natural_response=".", detected_language=lang, required_effects=[effect], confidence=1,
             )
+        elif shortcut:
+            analysis = shortcut
         else:
             context = self._build_session_context(session)
             context["recommended_strains"] = [
@@ -667,11 +732,11 @@ class SmartRAGService:
                     )
                 except Exception as exc:
                     analysis = QueryAnalysis.unavailable(lang, failure_reason(exc))
-        # An explicit subset of the previous list must not become a fresh
-        # catalog search just because none of the cards match the category.
+        # Keep the existing category guard for implicit references such as "only the indicas of these".
         if (previous and analysis.detected_category and not analysis.failure_reason
                 and not analysis.is_off_topic and not analysis.specific_strain_names
                 and not self._introduces_new_search_criteria(analysis)
+                and not (contextual and analysis.follow_up_intent)
                 and re.search(
                     r"\b(?:from (?:that|this|the previous) list|of (?:those|these)|"
                     r"de (?:esa|esta|la anterior) lista|de (?:esas|estas|las anteriores))\b",
@@ -692,19 +757,39 @@ class SmartRAGService:
             return _Turn(analysis, [], {"reason": reason})
 
         if session.awaiting_strain_name and analysis.is_follow_up and not analysis.specific_strain_names:
-            return self._ask_for_name(analysis, {})
+            if not (_enabled("NAME_ASSIST_ENABLED") and self._introduces_new_search_criteria(analysis)):
+                return self._ask_for_name(analysis, {}, repeated=True)
+            # A request by flavor/effect can start a fresh search after a failed name lookup.
+            analysis.is_follow_up = False
+
+        intent = analysis.follow_up_intent
+        positional = analysis.is_follow_up and intent and intent.strain_indices
+        scoped = bool(contextual and not analysis.specific_strain_names
+                      and (positional or _LIST_SCOPE.search(query)))
+        if scoped:
+            analysis.is_follow_up = True
+            if positional and [s.id for s in previous] != session.get_last_strains():
+                return self._missing_selection(analysis)
+            if intent and intent.action in {"compare", "sort"} and intent.field in {"thc", "cbd"}:
+                # "Lowest THC in this list" is a relative comparison, even if every card is above 10%.
+                setattr(analysis, intent.field + "_level", None)
+
         if (not analysis.is_follow_up and session.last_search_context
                 and self._should_inherit_search_context(query, analysis)):
             self._inherit_search_context_into(analysis, session.last_search_context)
 
         try:
+            if contextual and analysis.is_follow_up and not previous and not analysis.specific_strain_names:
+                return self._missing_selection(analysis)
             if analysis.is_follow_up and previous:
-                follow_up = await run_db(self._follow_up, query, analysis, previous)
+                follow_up = await run_db(self._follow_up, query, analysis, previous, scoped)
                 if follow_up:
+                    if shortcut:
+                        follow_up.filters["reason"] = "session_action"
                     return follow_up
 
             if analysis.specific_strain_names:
-                return await run_db(self._specific_turn, query, analysis)
+                return await run_db(self._specific_turn, query, analysis, session.awaiting_strain_name)
 
             turn = await self._ranked_turn(query, analysis, run_db)
         except Exception as exc:
@@ -751,34 +836,192 @@ class SmartRAGService:
             return []
         return self.vector_search.load_cards([lookup[key] for key in keys])
 
+    def _local_name_turn(self, query, lang, session):
+        """Run on the request DB thread, after safety checks and before external analysis."""
+        if query.lower() in {"indica", "sativa", "hybrid"}:
+            return None
+        assist = _enabled("NAME_ASSIST_ENABLED")
+        pending = session.pending_strain_names if assist and session.awaiting_strain_name else []
+        selected = confirmation(query, pending) if pending else None
+        filters = {"reason": "name_lookup"}
+        analysis = QueryAnalysis(natural_response="", detected_language=lang, confidence=1)
+        if selected == "":
+            return self._ask_for_name(analysis, filters, options=pending)
+        if pending and query.casefold().strip(" ¡!.,?") in {"no", "no thanks", "no gracias"}:
+            return self._ask_for_name(analysis, filters, repeated=True)
+        if (not session.conversation_history and not session.is_restored and not session.user_preferences
+                and not session.last_search_context and _enabled("CONTEXTUAL_ANSWERS_ENABLED")):
+            question = named_percentage(query)
+            if question:
+                name, field = question
+                cards = self._named_cards([name])
+                if len(cards) != 1:
+                    return None
+                turn = self._exact_turn(analysis, cards)
+                turn.filters["fact"] = field
+                return turn
+        literal = selected or query.strip()
+        cards = self._named_cards([literal]) if len(literal.split()) <= 6 else []
+        if cards:
+            return self._exact_turn(analysis, cards)
+        if not assist or session.is_restored or session.user_preferences or session.last_search_context:
+            return None
+
+        if selected:  # The catalog changed between the suggestion and confirmation.
+            return self._ask_for_name(analysis, filters, repeated=True)
+        request = name_request(query)
+        if not request:
+            return None
+        if request.name != literal:
+            cards = self._named_cards([request.name])
+            if cards:
+                analysis.required_flavors = [request.flavor] if request.flavor else None
+                analysis.detected_category = request.category
+                return self._exact_turn(analysis, cards)
+
+        # A confirmation must never silently discard the rest of the request.
+        if len(request.name) < 5 or (request.flavor and not request.explicit):
+            return None
+        if request.name.casefold() in _FEELING_ALIASES or request.name.casefold() in _NEGATIVE_ALIASES:
+            return None
+        options = []
+        if not request.flavor and not request.category:
+            candidates = self.repository.similar_names(request.name)
+            if candidates is None:
+                return None
+            options = suggestions(request.name, candidates)
+            if not options and request.explicit and not session.awaiting_strain_name:
+                prefix = shared_prefix(request.name, candidates)
+                if prefix:
+                    filters["name_prefix"] = prefix
+        repeated_name = (session.awaiting_strain_name and session.conversation_history
+                         and name_request(session.conversation_history[-1].get("query", "")) == request)
+        if not options and not request.explicit and not repeated_name:
+            return None
+        analysis.confidence = 0
+        return self._ask_for_name(analysis, filters, query, session.awaiting_strain_name, options)
+
+    def _exact_turn(self, analysis, cards):
+        analysis.specific_strain_names = [c.name for c in cards]
+        filters = {"specific_strain_query": True, "reason": "exact",
+                   "strain_names": analysis.specific_strain_names}
+        return self._checked_named_cards(analysis, cards, filters)
+
     @staticmethod
-    def _ask_for_name(analysis, filters):
+    def _ask_for_name(analysis, filters, query="", repeated=False, options=None):
         filters["outcome"] = "name_unresolved"
-        analysis.natural_response = (
-            "No encontré una coincidencia exacta con esos requisitos. ¿Puedes confirmar el nombre y el número?"
-            if analysis.detected_language == "es" else
-            "I couldn’t find an exact match for those criteria. Can you confirm the name and number?"
+        if options:
+            filters["name_suggestions"] = options
+        assist = _enabled("NAME_ASSIST_ENABLED")
+        analysis.natural_response = name_clarification(
+            analysis.detected_language, options=options, prefix=filters.get("name_prefix"),
+            repeated=repeated and assist, numbered=not assist or bool(re.search(r"\d", query)),
         )
+        analysis.suggested_follow_ups = options or []
         return _Turn(analysis, [], filters)
 
-    def _specific_turn(self, query, analysis):
+    def _specific_turn(self, query, analysis, repeated=False):
         names = analysis.specific_strain_names
         filters = {"specific_strain_query": True, "strain_names": names}
         # Never substitute a different numbered variant or a partial comparison.
         requested = re.findall(r"\d+", query)
         detected = re.findall(r"\d+", " ".join(names))
-        if requested and not (analysis.thc_level or analysis.cbd_level) and requested != detected:
-            return self._ask_for_name(analysis, filters)
+        request = name_request(query) if len(names) == 1 and _enabled("NAME_ASSIST_ENABLED") else None
+        if requested and requested != detected and (request or not (analysis.thc_level or analysis.cbd_level)):
+            return self._ask_for_name(analysis, filters, query, repeated)
         cards = self._named_cards(names)
-        if len(cards) != len(names) or any(self._excluded(c, analysis) for c in cards):
-            return self._ask_for_name(analysis, filters)
-        return _Turn(analysis, cards, filters, generate=not _enabled("CARD_SUMMARIES"))
+        for card in cards:
+            if self._excluded(card, analysis):
+                if _enabled("NAME_ASSIST_ENABLED"):
+                    return self._unconfirmed(analysis, filters, card, "exclusions")
+                return self._ask_for_name(analysis, filters, query, repeated)
+        if request:
+            if request.flavor:
+                analysis.required_flavors = [request.flavor]
+            if request.category:
+                analysis.detected_category = request.category
+            if request.name.casefold() != names[0].casefold() and not self._introduces_new_search_criteria(analysis):
+                # The analyzer may have dropped a variant or corrected a typo.
+                options = []
+                if (cards and requested == detected and not self._base_filters(analysis)
+                        and (self._find_mentioned_strain(request.name, cards) is not None
+                             or suggestions(request.name, [cards[0].name]))):
+                    options.append(cards[0].name)
+                return self._ask_for_name(analysis, filters, query, repeated, options)
+        if len(cards) != len(names):
+            return self._ask_for_name(analysis, filters, query, repeated)
+        return self._checked_named_cards(analysis, cards, filters, query)
 
-    def _follow_up(self, query, analysis, previous):
+    def _checked_named_cards(self, analysis, cards, filters, query=""):
+        if _enabled("NAME_ASSIST_ENABLED"):
+            for card in cards:
+                missing = self._missing_criterion(card, analysis, query)
+                if missing:
+                    return self._unconfirmed(analysis, filters, card, missing)
+        return _Turn(analysis, cards, filters,
+                     generate=filters.get("reason") != "exact" and not _enabled("CARD_SUMMARIES"))
+
+    @staticmethod
+    def _unconfirmed(analysis, filters, card, field):
+        filters.update(outcome="criteria_unconfirmed", unconfirmed_field=field)
+        analysis.natural_response = criterion_message(analysis.detected_language, card, field)
+        analysis.suggested_follow_ups = []
+        return _Turn(analysis, [], filters)
+
+    @classmethod
+    def _missing_criterion(cls, card, analysis, query):
+        bounds = cls._base_filters(analysis)
+        if "category" in bounds and card.category != bounds["category"]:
+            return "category"
+        for field in ("thc", "cbd"):
+            value = getattr(card, field)
+            if ("min_" + field in bounds and (value is None or value < bounds["min_" + field])
+                    or "max_" + field in bounds and (value is None or value > bounds["max_" + field])):
+                return field
+        for field, terms in (("flavors", analysis.required_flavors), ("feelings", analysis.required_effects),
+                             ("helps_with", analysis.required_helps_with), ("terpenes", analysis.required_terpenes)):
+            if not terms:
+                continue
+            labels = {str(getattr(tag, key, "") or "").casefold()
+                      for tag in getattr(card, field) for key in ("name", "name_en", "name_es")}
+            # Fuzzy taxonomy matches and substring hits cannot prove an exact card's attributes.
+            wanted = cls._attribute_aliases(terms, field)
+            if field == "terpenes":
+                wanted = [canonical_taxonomy_name("Terpene", name) for name in wanted]
+            matches = [term.strip().casefold() in labels for term in wanted if term.strip()]
+            alternatives = _ALTERNATIVE.search(_EXCLUSION.split(query, maxsplit=1)[0])
+            if not matches or not (any(matches) if alternatives else all(matches)):
+                return field
+        return None
+
+    @staticmethod
+    def _missing_selection(analysis):
+        analysis.natural_response = (
+            "No puedo identificar esa selección. ¿Qué variedades quieres consultar?"
+            if analysis.detected_language == "es" else
+            "I can’t identify that selection. Which strains did you mean?"
+        )
+        analysis.suggested_follow_ups = []
+        return _Turn(analysis, [], {"is_follow_up": True, "outcome": "selection_unresolved"})
+
+    def _follow_up(self, query, analysis, previous, scoped=False):
+        if _enabled("NAME_ASSIST_ENABLED") and len(analysis.specific_strain_names or []) <= 1:
+            request = name_request(query)
+            if (request and (request.flavor or request.category)
+                    and self._resolve_strains_in_session([request.name], previous)):
+                # The analyzer can label an explicit requirement as a description.
+                analysis.specific_strain_names = [request.name]
+                return None
+            if (request and analysis.specific_strain_name
+                    and request.name.casefold() != analysis.specific_strain_name.casefold()):
+                return None  # Check for a shortened or differently numbered variant.
+            if (analysis.specific_strain_name and self._base_filters(analysis)
+                    and not (analysis.follow_up_intent and analysis.follow_up_intent.action in {"compare", "sort"})):
+                return None
         similar = ("similar", "like this", "like these", "more like", "same kind", "alike")
-        if self._introduces_new_search_criteria(analysis) or (
+        if not scoped and (self._introduces_new_search_criteria(analysis) or (
             len(previous) <= 1 and any(k in query.lower() for k in similar)
-        ):
+        )):
             analysis.is_follow_up = False
             return None
 
@@ -794,12 +1037,44 @@ class SmartRAGService:
         intent = analysis.follow_up_intent or detect_follow_up_intent_keywords(query)
         if intent.field:
             intent.field = intent.field.lower()
+        if _enabled("CONTEXTUAL_ANSWERS_ENABLED"):
+            # Positions refer to the displayed order, before narrowing or ranking.
+            if intent.strain_indices and not names:
+                indices = list(dict.fromkeys(intent.strain_indices))
+                if any(i < 0 or i >= len(previous) for i in indices):
+                    return self._missing_selection(analysis)
+                previous = [previous[i] for i in indices]
+            if intent.action == "select" and not (names or intent.strain_indices):
+                if not scoped:
+                    return self._missing_selection(analysis)
+                # "Which of these fits me?" asks the assistant to choose from the list.
+                intent = FollowUpIntent(action="describe")
+            if scoped:
+                matches = []
+                for card in previous:
+                    missing = ("exclusions" if self._excluded(card, analysis)
+                               else self._missing_criterion(card, analysis, query))
+                    if not missing:
+                        matches.append(card)
+                if not matches:
+                    if len(previous) == 1:
+                        analysis.natural_response = criterion_message(analysis.detected_language, previous[0], missing)
+                    else:
+                        analysis.natural_response = (
+                            "No puedo confirmar esos requisitos en la lista anterior. ¿Qué requisito prefieres cambiar?"
+                            if analysis.detected_language == "es" else
+                            "I can’t confirm those requirements in the previous list. Which requirement could change?"
+                        )
+                    return _Turn(analysis, [], {"is_follow_up": True, "outcome": "no_matches"})
+                previous = matches
+            if intent.action == "select":
+                intent = intent.model_copy(update={"strain_indices": list(range(len(previous)))})
         if names and len(names) > 1 and intent.action not in ("sort", "compare"):
             return _Turn(analysis, previous, {
                 "is_follow_up": True, "specific_strain_query": True, "strain_names": names,
             }, generate=not _enabled("CARD_SUMMARIES"))
         descriptive = intent.action == "describe"
-        if descriptive and not names:
+        if descriptive and not names and not intent.strain_indices:
             idx = self._find_mentioned_strain(query, previous)
             if idx is not None:
                 intent = FollowUpIntent(action="select", strain_indices=[idx])
@@ -813,7 +1088,9 @@ class SmartRAGService:
             filters["strain_names"] = names
         return _Turn(analysis, cards, filters, generate=bool(cards) and not precise)
 
-    def _candidates(self, analysis, filters, query_text=""):
+    @staticmethod
+    def _base_filters(analysis):
+        filters = {}
         if analysis.detected_category:
             filters["category"] = analysis.detected_category
         for field, low, high in (("thc", 10, 20), ("cbd", 3, 7)):
@@ -822,6 +1099,10 @@ class SmartRAGService:
                 filters["max_" + field] = low if level == "low" else high
             if level in ("medium", "high"):
                 filters["min_" + field] = low if level == "medium" else high
+        return filters
+
+    def _candidates(self, analysis, filters, query_text=""):
+        filters.update(self._base_filters(analysis))
         query = self.filter_factory.create_from_params(filters).apply(
             self.repository.db.query(StrainModel)
         )
@@ -1043,6 +1324,17 @@ class SmartRAGService:
             )
         return cleaned
 
+    @staticmethod
+    def _attribute_aliases(user_inputs, taxonomy_field):
+        aliases = {
+            "helps_with": {"dormir": "Insomnia", "sueño": "Insomnia", "sleep": "Insomnia",
+                           "dolor crónico": "Pain", "chronic pain": "Pain"},
+            "feelings": _FEELING_ALIASES,
+            "negatives": _NEGATIVE_ALIASES,
+            "flavors": {"cítrico": "citrus", "terrosa": "earthy"},
+        }.get(taxonomy_field, {})
+        return [aliases.get(value.strip().lower(), value) for value in user_inputs]
+
     def _resolve_to_db_values(
         self,
         user_inputs: List[str],
@@ -1068,14 +1360,7 @@ class SmartRAGService:
 
         # SQL checks both language columns. Prefer known bilingual aliases over
         # a weak trigram guess against only the current locale.
-        aliases = {
-            "helps_with": {"dormir": "Insomnia", "sueño": "Insomnia", "sleep": "Insomnia",
-                           "dolor crónico": "Pain", "chronic pain": "Pain"},
-            "feelings": _FEELING_ALIASES,
-            "negatives": _NEGATIVE_ALIASES,
-            "flavors": {"cítrico": "citrus", "terrosa": "earthy"},
-        }.get(taxonomy_field, {})
-        user_inputs = [aliases.get(value.strip().lower(), value) for value in user_inputs]
+        user_inputs = self._attribute_aliases(user_inputs, taxonomy_field)
 
         if not self.fuzzy_matcher:
             # Fallback: return inputs as-is (ILIKE will be used)
@@ -1343,27 +1628,10 @@ class SmartRAGService:
 
         # Save search context for "otras opciones" / "more options" inheritance
         if analysis.is_search_query and strains:
-            search_ctx: Dict[str, Any] = {}
-            if analysis.detected_category:
-                search_ctx['detected_category'] = analysis.detected_category
-            if analysis.required_helps_with:
-                search_ctx['required_helps_with'] = analysis.required_helps_with
-            if analysis.required_effects:
-                search_ctx['required_effects'] = analysis.required_effects
-            if analysis.required_flavors:
-                search_ctx['required_flavors'] = analysis.required_flavors
-            if analysis.required_terpenes:
-                search_ctx['required_terpenes'] = analysis.required_terpenes
-            if analysis.exclude_negatives:
-                search_ctx['exclude_negatives'] = analysis.exclude_negatives
-            if analysis.excluded_feelings:
-                search_ctx['excluded_feelings'] = analysis.excluded_feelings
-            if analysis.excluded_flavors:
-                search_ctx['excluded_flavors'] = analysis.excluded_flavors
-            if analysis.thc_level:
-                search_ctx['thc_level'] = analysis.thc_level
-            if analysis.cbd_level:
-                search_ctx['cbd_level'] = analysis.cbd_level
+            search_ctx = {k: getattr(analysis, k) for k in _SEARCH_FIELDS if getattr(analysis, k)}
+            if analysis.is_follow_up and session.last_search_context and _enabled("CONTEXTUAL_ANSWERS_ENABLED"):
+                # A narrower look at the same results preserves the original goals.
+                search_ctx = {**session.last_search_context, **search_ctx}
             if search_ctx or not analysis.is_follow_up:
                 session.last_search_context = search_ctx or None
 
@@ -1402,10 +1670,14 @@ class SmartRAGService:
 
         # Build compact strains
         compact_strains = self._build_compact_strains(strains, language=analysis.detected_language)
-        if strains and filters_applied.get("specific_strain_query") and (
-                filters_applied.get("reason") == "exact" or _enabled("CARD_SUMMARIES")):
-            response_text = self._card_summary(compact_strains, analysis.detected_language)
-        if strains and filters_applied.get("reason") == "language_switch":
+        reason = filters_applied.get("reason")
+        contextual = _enabled("CONTEXTUAL_ANSWERS_ENABLED")
+        if filters_applied.get("fact"):
+            response_text = answer_facts(compact_strains, filters_applied["fact"], analysis.detected_language)
+        elif len(compact_strains) == 1 and reason == "exact" and contextual:
+            response_text = profile(compact_strains[0], analysis.detected_language)
+        elif strains and (reason in {"language_switch", "exact"}
+                          or (filters_applied.get("specific_strain_query") and _enabled("CARD_SUMMARIES"))):
             response_text = self._card_summary(compact_strains, analysis.detected_language)
 
         response_filters = dict(filters_applied)
@@ -1416,7 +1688,8 @@ class SmartRAGService:
             source = "fallback"
             response_filters["reason"] = "analysis_unavailable"
         elif response_filters.get("reason") in (
-            "quick_pre_filter", "commerce", "security", "exact", "language_switch", "catalog_unavailable", "preset"
+            "quick_pre_filter", "commerce", "security", "exact", "language_switch", "catalog_unavailable",
+            "preset", "name_lookup", "session_action",
         ):
             source = "local"
         else:
@@ -1425,9 +1698,16 @@ class SmartRAGService:
         ANALYSIS_RESULTS.labels(source, analysis.failure_reason or "ok").inc()
 
         # Quick actions
-        quick_actions = analysis.suggested_follow_ups or self._generate_contextual_actions(
-            strains, analysis.detected_language, session
-        )
+        if compact_strains and contextual:
+            has_preferences = bool((analysis.is_follow_up and session.last_search_context)
+                                   or any(getattr(analysis, k) for k in _SEARCH_FIELDS))
+            choices = action_choices(compact_strains, analysis.detected_language, has_preferences)
+            more = "Buscar más opciones" if analysis.detected_language == "es" else "Find more options"
+            quick_actions = [*choices, more][:4]
+        else:
+            quick_actions = analysis.suggested_follow_ups or self._generate_contextual_actions(
+                strains, analysis.detected_language, session
+            )
 
         return ChatResponse(
             response=response_text,
@@ -1458,7 +1738,7 @@ class SmartRAGService:
                 return None
             if lang == "es":
                 return getattr(obj, "name_es", None) or getattr(obj, "name_en", None) or getattr(obj, "name", None)
-            return getattr(obj, "name_en", None) or getattr(obj, "name_es", None) or getattr(obj, "name", None)
+            return getattr(obj, "name_en", None) or getattr(obj, "name", None) or getattr(obj, "name_es", None)
         
         compact_strains = []
         for strain in strains:

@@ -85,10 +85,8 @@ class FollowUpExecutor:
 
         logger.info(f"Executing follow-up: action={intent.action}, field={intent.field}, order={intent.order}")
 
-        if intent.action == "compare":
-            return self._compare(intent, session_strains, language)
-        elif intent.action == "sort":
-            return self._sort(intent, session_strains, language)
+        if intent.action in {"compare", "sort"}:
+            return self._numeric(intent, session_strains, language)
         elif intent.action == "filter":
             return self._filter(intent, session_strains, language)
         elif intent.action == "select":
@@ -96,117 +94,48 @@ class FollowUpExecutor:
         else:  # describe
             return self._describe(session_strains, language)
 
-    def _compare(
-        self,
-        intent: FollowUpIntent,
-        strains: List[Strain],
-        language: str
-    ) -> Tuple[List[Strain], str]:
-        """
-        Compare strains by field and return best match.
-
-        Handles: "which has highest THC?", "which is strongest?", "lowest CBD?"
-        """
-        field = intent.field or "thc"
-        order = intent.order or "desc"  # Default to highest
-
-        # Get field value extractor
-        if field not in ("thc", "cbd", "cbg"):
+    def _numeric(self, intent, strains, language):
+        """Compare only recorded percentages, retaining exact values and all ties."""
+        field = intent.field
+        if field not in {"thc", "cbd", "cbg"}:
             return self._describe(strains, language)
-        strains = [s for s in strains if getattr(s, field) is not None]
-        if not strains:
-            return [], (f"No hay datos de {field.upper()}." if language == "es"
-                        else f"No {field.upper()} data available.")
+        es = language == "es"
+        label = field.upper()
+        descending = intent.order != "asc"
+        known = [s for s in strains if getattr(s, field) is not None]
+        if not known:
+            return [], f"No hay datos de {label}." if es else f"No {label} data available."
 
-        def get_value(card):
-            return float(getattr(card, field))
+        def value(card):
+            return getattr(card, field)
 
-        sorted_strains = sorted(
-            strains,
-            key=get_value,
-            reverse=(order == "desc")
-        )
-
-        # Get best match
-        best = sorted_strains[0]
-        best_value = get_value(best)
-
-        # Generate response
-        if language == "es":
-            if order == "desc":
-                metric_word = "más alto" if field in ["thc", "cbd", "cbg"] else "más fuerte"
+        known.sort(key=value, reverse=descending)
+        if intent.action == "sort":
+            details = ", ".join(f"{s.name} ({value(s)}%)" for s in known)
+            if es:
+                order = "mayor a menor" if descending else "menor a mayor"
+                text = f"Por {label}, de {order} — {details}."
             else:
-                metric_word = "más bajo" if field in ["thc", "cbd", "cbg"] else "más suave"
-
-            field_name = {"thc": "THC", "cbd": "CBD", "cbg": "CBG"}.get(field, field.upper())
-            response = f"De la lista anterior, {best.name} tiene el {field_name} {metric_word} con {best_value:.1f}%."
-
-            # Add runner-up if more than 1 strain
-            if len(sorted_strains) > 1:
-                second = sorted_strains[1]
-                second_value = get_value(second)
-                response += f" Le sigue {second.name} con {second_value:.1f}%."
+                order = "highest to lowest" if descending else "lowest to highest"
+                text = f"By {label}, {order} — {details}."
         else:
-            if order == "desc":
-                metric_word = "highest" if field in ["thc", "cbd", "cbg"] else "strongest"
+            best = value(known[0])
+            winners = [s.name for s in known if value(s) == best]
+            names = ", ".join(winners)
+            if es:
+                word = "más alto" if descending else "más bajo"
+                text = f"El valor de {label} {word} registrado es del {best}% en {names}."
             else:
-                metric_word = "lowest" if field in ["thc", "cbd", "cbg"] else "mildest"
-
-            field_name = {"thc": "THC", "cbd": "CBD", "cbg": "CBG"}.get(field, field.upper())
-            response = f"From the previous list, {best.name} has the {metric_word} {field_name} at {best_value:.1f}%."
-
-            if len(sorted_strains) > 1:
-                second = sorted_strains[1]
-                second_value = get_value(second)
-                response += f" {second.name} follows with {second_value:.1f}%."
-
-        return sorted_strains, response
-
-    def _sort(
-        self,
-        intent: FollowUpIntent,
-        strains: List[Strain],
-        language: str
-    ) -> Tuple[List[Strain], str]:
-        """
-        Sort strains by field.
-
-        Handles: "sort by THC", "order by CBD descending"
-        """
-        field = intent.field or "thc"
-        order = intent.order or "desc"
-
-        if field not in ("thc", "cbd", "cbg"):
-            return self._describe(strains, language)
-        strains = [s for s in strains if getattr(s, field) is not None]
-        if not strains:
-            return [], (f"No hay datos de {field.upper()}." if language == "es"
-                        else f"No {field.upper()} data available.")
-
-        def get_value(card):
-            return float(getattr(card, field))
-
-        sorted_strains = sorted(
-            strains,
-            key=get_value,
-            reverse=(order == "desc")
-        )
-
-        # Generate response
-        field_name = {"thc": "THC", "cbd": "CBD", "cbg": "CBG"}.get(field, field.upper())
-        strain_list = ", ".join([
-            f"{s.name} ({get_value(s):.1f}%)"
-            for s in sorted_strains[:3]
-        ])
-
-        if language == "es":
-            order_word = "mayor a menor" if order == "desc" else "menor a mayor"
-            response = f"Aquí están ordenadas por {field_name} de {order_word}: {strain_list}."
-        else:
-            order_word = "highest to lowest" if order == "desc" else "lowest to highest"
-            response = f"Here they are sorted by {field_name} from {order_word}: {strain_list}."
-
-        return sorted_strains, response
+                word = "highest" if descending else "lowest"
+                text = f"The {word} recorded {label} is {best}% for {names}."
+            if len(winners) == 1 and len(known) > 1:
+                second = known[1]
+                text += (f" Le sigue {second.name} con {value(second)}%." if es else
+                         f" {second.name} follows at {value(second)}%.")
+        if len(known) < len(strains):
+            text += (f" Omití las fichas sin datos de {label}." if es else
+                     f" I skipped entries with no {label} data.")
+        return known, text
 
     def _filter(
         self,
