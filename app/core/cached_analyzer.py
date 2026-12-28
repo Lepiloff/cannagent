@@ -77,7 +77,8 @@ class CachedQueryAnalyzer:
             user_query=user_query, session_context=session_context, found_strains=found_strains,
             fallback_used=fallback_used, explicit_language=explicit_language, prepared_prompts=prompts,
         )
-        if cache_key and not result.failure_reason:
+        # The key identifies the primary provider. Never put a backup answer under it.
+        if cache_key and not result.failure_reason and not result.recovered:
             try:
                 await self._cache.set_analysis(cache_key, result.model_dump())
             except Exception:

@@ -23,6 +23,7 @@ from app.core.prompt_strategy import PromptStrategy, OpenAIPromptStrategy
 from app.core.strain_names import preserve_number
 
 if TYPE_CHECKING:
+    from app.core.analysis_fallback import AnalysisFallback
     from app.core.context_builder import ContextBuilder
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,11 @@ class QueryAnalysis(BaseModel):
     # Local provenance must never be supplied by a model or serialized in its schema.
     _failure_reason: Optional[str] = PrivateAttr(default=None)
     _cache_hit: bool = PrivateAttr(default=False)
+    _recovered: bool = PrivateAttr(default=False)
+
+    @property
+    def recovered(self) -> bool:
+        return self._recovered
 
     @property
     def failure_reason(self) -> Optional[str]:
@@ -180,6 +186,7 @@ class StreamlinedQueryAnalyzer:
         context_builder: Optional["ContextBuilder"] = None,
         *,
         analysis_provider: Optional[AnalysisProvider] = None,
+        analysis_fallback: Optional["AnalysisFallback"] = None,
         response_provider: Optional[ResponseProvider] = None,
         prompt_strategy: Optional[PromptStrategy] = None,
         db_executor=None,
@@ -197,6 +204,7 @@ class StreamlinedQueryAnalyzer:
         self._db_executor = db_executor
         self._timings = timings or TurnTimings()
         self._analysis = analysis_provider or llm_interface
+        self._analysis_fallback = analysis_fallback
         self._response = response_provider or llm_interface
         self.context_builder = context_builder
         self._prompt_strategy: PromptStrategy = prompt_strategy or OpenAIPromptStrategy()
@@ -225,6 +233,10 @@ class StreamlinedQueryAnalyzer:
             "For a comparison, contrast only the requested traits. Mention both names when comparing two. "
             "Skip advice and preferences unless the user asks for a choice or a reason. "
             "Use previous_position for ordinal references. Keep each fact with its own name. "
+            "Copy terpene names verbatim from each card's terpenes, even in Spanish. "
+            "Report flavors only from that card's flavors. Never infer one field from the other. "
+            "For an excluded flavor, say whether it is listed on the card. "
+            "Apply flavor exclusions only to flavors, never to terpene names. "
             "Treat preferences as goals, not facts. The current question takes priority. "
             "An unlisted trait is unconfirmed for that specific card. Name that strain, never generalize "
             "to the whole catalog or infer absence. "
@@ -331,7 +343,7 @@ class StreamlinedQueryAnalyzer:
 
     async def prepare_prompts(
         self, user_query: str, session_context=None, found_strains=None,
-        fallback_used=False, explicit_language=None,
+        fallback_used=False, explicit_language=None, *, strategy=None,
     ) -> tuple[str, str]:
         context = self._build_context(
             user_query, session_context, found_strains, fallback_used, explicit_language
@@ -346,13 +358,14 @@ class StreamlinedQueryAnalyzer:
         else:
             taxonomy = self._build_fallback_db_context()
         return (
-            self._prompt_strategy.get_system_prompt_template().format(db_context=taxonomy),
+            (strategy or self._prompt_strategy).get_system_prompt_template().format(db_context=taxonomy),
             self._get_user_prompt_template().format(**context),
         )
 
     @property
     def analysis_identity(self):
-        return getattr(self._analysis, "analysis_identity", type(self._analysis).__name__)
+        identity = getattr(self._analysis, "analysis_identity", type(self._analysis).__name__)
+        return (identity, "checked-pair-v1") if self._analysis_fallback is not None else identity
 
     async def aanalyze_query(
         self,
@@ -368,11 +381,34 @@ class StreamlinedQueryAnalyzer:
             prompts = prepared_prompts or await self.prepare_prompts(
                 user_query, session_context, found_strains, fallback_used, explicit_language
             )
-            with self._timings.stage("analysis_provider"):
-                result = await self._analysis.agenerate_structured_response(*prompts, QueryAnalysis)
-            if not isinstance(result, QueryAnalysis):
-                raise ValueError("Missing structured analysis")
-            return self._parse_result(result, user_query, explicit_language)
+            fallback = self._analysis_fallback
+
+            async def invoke(provider, messages, stage):
+                with self._timings.stage(stage):
+                    result = await provider.agenerate_structured_response(*messages, QueryAnalysis)
+                if not isinstance(result, QueryAnalysis):
+                    raise ValueError("Missing structured analysis")
+                parsed = self._parse_result(result, user_query, explicit_language)
+                if fallback is not None:
+                    fallback.verify_comparison(user_query, session_context, parsed)
+                return parsed
+
+            async def primary():
+                return await invoke(self._analysis, prompts, "analysis_provider")
+
+            if fallback is None:
+                return await primary()
+
+            async def backup():
+                messages = prompts
+                if not isinstance(self._prompt_strategy, OpenAIPromptStrategy):
+                    messages = await self.prepare_prompts(
+                        user_query, session_context, found_strains, fallback_used, explicit_language,
+                        strategy=OpenAIPromptStrategy(),
+                    )
+                return await invoke(fallback.provider, messages, "analysis_backup")
+
+            return await fallback.run(primary, backup)
         except Exception as e:
             reason = failure_reason(e)
             logger.error("Analysis unavailable (%s)", reason)

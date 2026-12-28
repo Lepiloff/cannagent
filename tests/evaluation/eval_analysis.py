@@ -617,12 +617,12 @@ async def evaluate_case_direct(case: Dict, analyzer, system_prompt: str = "") ->
             explicit_language=language,
         )
         latency_ms = (time.perf_counter() - start) * 1000
-        if analysis.failure_reason or analysis.cache_hit:
+        if analysis.failure_reason or analysis.cache_hit or analysis.recovered:
             return CaseResult(
                 case_id=case_id, query=query, language=language, tags=tags,
                 passed=False, latency_ms=latency_ms, groq_known_failure=groq_known,
-                source="fallback" if analysis.failure_reason else "cache",
-                error=analysis.failure_reason or "unexpected_cache_hit",
+                source="recovered" if analysis.recovered else ("fallback" if analysis.failure_reason else "cache"),
+                error=analysis.failure_reason or ("unexpected_backup" if analysis.recovered else "unexpected_cache_hit"),
             )
     except Exception as e:
         return CaseResult(
@@ -698,7 +698,7 @@ def _load_catalog_context():
     return ContextBuilder(cache)
 
 
-async def run_direct(cases: List[Dict], runs: int, *, catalog=False) -> tuple:
+async def run_direct(cases: List[Dict], runs: int, *, catalog=False, compact=False) -> tuple:
     """Run all cases directly against the analyzer (no API).
     Returns (results, provider_name, model_name).
     """
@@ -718,18 +718,28 @@ async def run_direct(cases: List[Dict], runs: int, *, catalog=False) -> tuple:
     from app.core.streamlined_analyzer import StreamlinedQueryAnalyzer
 
     registry = get_llm_registry()
-    analyzer = StreamlinedQueryAnalyzer(
-        registry.get_default_llm(),
-        context_builder=await asyncio.to_thread(_load_catalog_context) if catalog else None,
-        analysis_provider=registry.get_analysis_provider(),
-        response_provider=registry.get_response_provider(),
-        prompt_strategy=registry.get_prompt_strategy(),
-    )
-
     provider_name, model = registry.analysis_target()
     requested = (os.getenv("ANALYSIS_LLM_PROVIDER") or "openai").strip().lower()
     if provider_name != requested or provider_name == "mock":
         raise RuntimeError(f"Expected {requested} analysis, got {provider_name}")
+    provider = registry.get_analysis_provider()
+    if compact:
+        if provider_name != "openai":
+            raise ValueError("--compact requires OpenAI analysis")
+        if __package__:
+            from .compact_analysis import CompactAnalysisProvider
+        else:
+            from compact_analysis import CompactAnalysisProvider
+        provider = CompactAnalysisProvider(provider)
+        model += " (compact)"
+    analyzer = StreamlinedQueryAnalyzer(
+        registry.get_default_llm(),
+        context_builder=await asyncio.to_thread(_load_catalog_context) if catalog else None,
+        analysis_provider=provider,
+        response_provider=registry.get_response_provider(),
+        prompt_strategy=registry.get_prompt_strategy(),
+    )
+
     print(f"{GREEN}Direct mode — provider: {provider_name}, model: {model}, "
           f"strategy: {type(analyzer._prompt_strategy).__name__}{RESET}")
 
@@ -748,7 +758,8 @@ async def run_direct(cases: List[Dict], runs: int, *, catalog=False) -> tuple:
         if runs > 1:
             print(f"{DIM}--- Run {run_idx + 1}/{runs} ---{RESET}")
         for case in cases:
-            result = await evaluate_case_direct(case, analyzer, system_prompt)
+            # The expanded QueryAnalysis would overestimate compact completion tokens.
+            result = await evaluate_case_direct(case, analyzer, "" if compact else system_prompt)
             result.run = run_idx + 1
             result.group = case.get("group", "reference")
             all_results.append(result)
@@ -813,6 +824,7 @@ def print_cost_comparison(report: EvalReport):
 def main():
     parser = argparse.ArgumentParser(description="Evaluation pipeline for QueryAnalysis")
     parser.add_argument("--catalog", action="store_true", help="Direct mode with the configured DB taxonomy")
+    parser.add_argument("--compact", action="store_true", help="Direct OpenAI evaluation with a smaller schema")
     parser.add_argument("--include-audit", action="store_true", help="Add 10 synthetic direct cases")
     parser.add_argument("--mode", choices=("blocking", "stream", "both"), default="blocking")
     parser.add_argument("--tags", help="Comma-separated tags to filter test cases")
@@ -834,6 +846,8 @@ def main():
         parser.error("--runs must be positive")
     if args.catalog and not args.direct:
         parser.error("--catalog requires --direct")
+    if args.compact and (not args.direct or args.costs):
+        parser.error("--compact requires --direct without --costs")
     if args.include_audit:
         if not args.direct:
             parser.error("--include-audit requires --direct (fictional names)")
@@ -857,7 +871,9 @@ def main():
     print(f"\nRunning {len(cases)} test cases ({args.runs} run(s) each)...\n")
 
     if args.direct:
-        all_results, provider_name, model_name = asyncio.run(run_direct(cases, args.runs, catalog=args.catalog))
+        all_results, provider_name, model_name = asyncio.run(
+            run_direct(cases, args.runs, catalog=args.catalog, compact=args.compact)
+        )
     else:
         provider_name, model_name = "api", ""
         api_base = args.api_url

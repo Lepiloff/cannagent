@@ -207,6 +207,7 @@ def pipeline(monkeypatch):
     registry = MagicMock()
     registry.get_default_llm.return_value = llm
     registry.get_analysis_provider.return_value = llm
+    registry.get_analysis_fallback.return_value = None
     registry.get_embedding_provider.return_value = llm
     registry.get_response_provider.return_value = llm
     registry.get_prompt_strategy.return_value = OpenAIPromptStrategy()
@@ -216,7 +217,7 @@ def pipeline(monkeypatch):
     monkeypatch.setattr("app.core.cache.cache_service", Cache())
     monkeypatch.setattr("app.db.database.SessionLocal", lambda: db)
     monkeypatch.setattr(rag.VectorSearchService, "_search_with_embedding", lambda *args: cards)
-    return SimpleNamespace(service=SmartRAGService(), llm=llm, sessions=sessions, cards=cards)
+    return SimpleNamespace(service=SmartRAGService(), llm=llm, sessions=sessions, cards=cards, registry=registry)
 
 
 async def ask(pipeline, query, language, stream):
@@ -1025,6 +1026,8 @@ async def test_consultation_skips_reanalysis_keeps_preferences_and_unknown_thc(c
     assert [c["id"] for c in data["cards"]] == [1, 3, 2]
     assert data["cards"][0]["thc"] is None
     assert data["cards"][1]["feelings"] == (["Concentrado"] if lang == "es" else ["Focused"])
+    assert "terpenes" not in data["cards"][1]
+    assert r["recommended_strains"][1]["terpenes"] == [{"name": "Limonene"}]
     p.llm.agenerate_structured_response.assert_not_awaited()
     p.llm.agenerate_embedding.assert_not_awaited()
 
@@ -1343,3 +1346,310 @@ async def test_choose_among_these_is_not_a_broken_ordinal(consultation, stream):
     assert r["response"] == text and [s["id"] for s in r["recommended_strains"]] == [3]
     assert [s["id"] for s in prompts[0]["cards"]] == [3]
     p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("lang,question,notice,traits", [
+    ("en", "I like lemon and creativity but want to avoid dizziness. What would you suggest and why?",
+     "individual reactions vary", ["lemon", "creative", "lime"]),
+    ("es", "Me gusta el limón y la creatividad. Quiero evitar los mareos. ¿Qué sugieres y por qué?",
+     "cada persona puede reaccionar", ["limón", "creativo", "lima"]),
+])
+async def test_side_effect_summary_explains_verified_matches(pipeline, monkeypatch, stream, lang, question, notice, traits):
+    from app.models.database import Feeling, Flavor, Negative
+
+    p = pipeline
+    effect = "creatividad" if lang == "es" else "Creative"
+    set_analysis(p, required_flavors=["Lemon"], required_effects=[effect], exclude_negatives=["Dizzy"],
+                 answer_focus="explain")
+    for card in p.cards:
+        card.flavors = [Flavor(name="lemon", name_es="Limón")]
+        card.feelings = [Feeling(name="Creative", name_es="Creativo")]
+    p.cards[0].flavors.append(Flavor(name="lime", name_es="Lima"))
+    p.cards[2].negatives = [Negative(name="Dizzy")]
+    monkeypatch.setattr(SmartRAGService, "_candidates", lambda *args: p.cards)
+    prompts = record_answer(p, "wrong")
+    r = await ask(p, question, lang, stream)
+    answer = r["response"].lower()
+    assert r["filters_applied"]["side_effect_summary"] and not prompts
+    assert [s["id"] for s in r["recommended_strains"]] == [1, 2, 4, 5]
+    assert all(t in answer for t in [notice, "example 1", "example 2", *traits])
+    assert ("both" if lang == "en" else "ambas") in answer
+    assert "example 3" not in answer and "thc" not in answer
+    assert p.sessions.saved[-1].conversation_history[-1]["response"] == r["response"]
+
+
+@pytest.mark.asyncio
+async def test_partial_match_does_not_share_traits_or_invent_advantages(pipeline, monkeypatch):
+    from app.models.database import Flavor
+
+    p = pipeline
+    set_analysis(p, required_flavors=["lemon"], required_effects=["Creative"], exclude_negatives=["Dizzy"])
+    p.cards[0].flavors = [Flavor(name="lemon")]
+    p.cards[1].flavors = [Flavor(name="pineapple")]
+    monkeypatch.setattr(SmartRAGService, "_candidates", lambda *args: p.cards)
+    r = await ask(p, "Creative lemon without dizziness", "en", False)
+    assert "lemon" in r["response"] and "Creative" not in r["response"]
+    assert "both" not in r["response"].lower() and "individual reactions vary" in r["response"]
+    assert "matches your request" not in r["response"]
+    assert "Example 2" not in r["response"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("lang,question,term,expected", [
+    ("en", "Which of those have citrus notes, and how do their other flavors differ?", "citrus", "lemon"),
+    ("es", "¿Cuáles de estas tienen notas cítricas y qué otros sabores tienen?", "Cítricos", "limón"),
+])
+async def test_citrus_nearby_note_keeps_list_and_followup_positions(consultation, stream, lang, question, term, expected):
+    from app.models.database import Flavor
+
+    p = consultation
+    p.cards[2].flavors.append(Flavor(name="lemon", name_es="Limón"))
+    set_analysis(p, is_follow_up=True, required_flavors=[term], answer_focus="explain",
+                 follow_up_intent={"action": "compare"})
+    before = p.sessions.saved[-1].last_search_context.copy()
+    prompts = record_answer(p, "wrong")
+    r = await ask(p, question, lang, stream)
+    assert r["filters_applied"]["outcome"] == "no_matches" and not r["recommended_strains"]
+    assert all(t in r["response"].lower() for t in ("oreoz", expected, "vainilla" if lang == "es" else "vanilla"))
+    assert ("exacta" if lang == "es" else "exact") in r["response"].lower()
+    assert p.sessions.saved[-1].get_last_strains() == [1, 3, 2]
+    assert p.sessions.saved[-1].last_search_context == before
+    set_analysis(p, is_follow_up=True, follow_up_intent={"action": "select", "strain_indices": [1]},
+                 answer_focus="flavors")
+    again = await ask(p, "¿Y la segunda?" if lang == "es" else "What about the second?", lang, not stream)
+    assert [c["id"] for c in again["recommended_strains"]] == [3]
+    assert not prompts
+    p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current,previous", [
+    ({"excluded_flavors": ["lemon"]}, {}), ({"excluded_flavors": ["Cítricos"]}, {}),
+    ({"excluded_flavors": ["limon"]}, {}), ({}, {"excluded_flavors": ["limon"]}),
+    ({"exclude_negatives": ["Dizziness"]}, {}), ({"required_effects": ["Relaxed"]}, {}),
+    ({"required_flavors": ["citrus", "apple"]}, {}), ({"required_terpenes": ["Pinene"]}, {}),
+    ({"thc_level": "high"}, {}), ({"detected_category": "Indica"}, {}),
+    ({"follow_up_intent": {"action": "filter", "field": "category", "filter_value": "Indica"}}, {}),
+    ({"follow_up_intent": {"action": "filter", "field": "thc", "filter_value": "high"}}, {}),
+    ({}, {"excluded_flavors": ["limón"]}), ({}, {"exclude_negatives": ["mareo"]}),
+    ({}, {"excluded_feelings": ["Focused"]}), ({}, {"excluded_flavors": ["citrus"]}),
+    ({}, {"excluded_flavors": [None]}),
+])
+async def test_related_note_never_relaxes_other_requirements(consultation, current, previous):
+    from app.models.database import Flavor
+
+    p = consultation
+    p.cards[2].flavors = [Flavor(name="lemon", name_es="Limón")]
+    p.sessions.saved[-1].last_search_context = previous
+    set_analysis(p, is_follow_up=True, **{"required_flavors": ["citrus"], **current})
+    r = await ask(p, "Which of these have citrus notes?", "en", True)
+    assert not r["recommended_strains"] and "Oreoz" not in r["response"]
+    assert not r.get("warnings") and r["filters_applied"]["outcome"] == "no_matches"
+    assert not r["filters_applied"].get("related_flavor")
+    assert p.sessions.saved[-1].get_last_strains() == [1, 3, 2]
+    p.llm.agenerate_embedding.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_citrus_position_keeps_the_specific_answer(consultation):
+    from app.models.database import Flavor
+
+    p = consultation
+    p.cards[2].flavors = [Flavor(name="lemon", name_es="Limón")]
+    set_analysis(p, is_follow_up=True, required_flavors=["citrus"],
+                 follow_up_intent={"action": "select", "strain_indices": [1]})
+    result = await ask(p, "From this list, does the second one have citrus notes?", "en", True)
+    assert result["filters_applied"]["outcome"] == "no_matches"
+    assert not result["filters_applied"].get("related_flavor")
+    assert "Oreoz" in result["response"] and "doesn't confirm" in result["response"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lang,term,question", [
+    ("en", "citrus", "Which of these have citrus flavors?"),
+    ("es", "Cítricas", "¿Cuáles de estas tienen notas cítricas?"),
+    ("es", "citricos", "¿Cuáles de estas tienen sabores citricos?"),
+])
+async def test_citrus_uses_flavor_tags_and_prefers_exact_matches(consultation, lang, term, question):
+    from app.models.database import Flavor
+
+    p = consultation
+    set_analysis(p, is_follow_up=True, required_flavors=[term], answer_focus="flavors")
+    r = await ask(p, question, lang, False)
+    assert "Oreoz" not in r["response"]  # Limonene is a terpene.
+    p.cards[0].flavors = [Flavor(name="citrus", name_es="Cítricos")]
+    p.cards[2].flavors = [Flavor(name="lemon", name_es="Limón")]
+    exact = await ask(p, question, lang, True)
+    assert [c["id"] for c in exact["recommended_strains"]] == [1]
+    assert "Oreoz" not in exact["response"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lang,query", [
+    ("en", "Which of these have the exact citrus tag only?"),
+    ("es", "¿Cuáles de estas tienen la etiqueta exacta de cítricos?"),
+])
+async def test_citrus_respects_explicit_exactness(consultation, lang, query):
+    from app.models.database import Flavor
+
+    p = consultation
+    p.cards[2].flavors = [Flavor(name="lemon", name_es="Limón")]
+    set_analysis(p, is_follow_up=True, required_flavors=["citrus"])
+    result = await ask(p, query, lang, False)
+    assert result["filters_applied"]["outcome"] == "no_matches"
+    assert "Oreoz" not in result["response"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query,preferences", [
+    ("¿Por qué aparece el pineno en la segunda?", {}),
+    ("¿Por qué tiene esos terpenos la segunda?", {}),
+    ("¿Por qué encaja la segunda?", {"required_terpenes": ["Pinene"]}),
+])
+async def test_flavor_exclusion_keeps_requested_terpene_in_follow_up(consultation, query, preferences):
+    from app.models.database import Terpene
+
+    p = consultation
+    p.cards[2].dominant_terpene = Terpene(name="Pinene")
+    p.sessions.saved[-1].last_search_context = {"excluded_flavors": ["pino"], **preferences}
+    prompts = record_answer(p, "La ficha de Oreoz indica Pinene.")
+    set_analysis(p, is_follow_up=True, answer_focus="explain",
+                 follow_up_intent={"action": "describe", "strain_indices": [1]})
+    await ask(p, query, "es", True)
+    assert prompts[0]["cards"][0]["terpenes"] == ["Pinene"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_flavor_exclusion_separates_pinene_from_pine_without_hiding_card_data(consultation, stream, monkeypatch):
+    from app.models.database import Flavor, Terpene
+
+    p = consultation
+    p.sessions.saved.clear()
+    p.cards[0].flavors = [Flavor(name="citrus", name_es="Cítricos")]
+    p.cards[0].dominant_terpene = Terpene(name="Pinene")
+    p.cards[1].flavors = [Flavor(name="pine", name_es="Pino")]
+    p.cards = p.cards[:2]
+    monkeypatch.setattr(SmartRAGService, "_candidates", lambda *args: p.cards)
+    monkeypatch.setattr("app.core.vector_search_service.VectorSearchService._search_with_embedding",
+                        lambda *args: p.cards)
+    set_analysis(p, required_flavors=["Cítricos"], excluded_flavors=["Pino"])
+    prompts = record_answer(p, "Cafe Racer tiene notas cítricas.")
+    r = await ask(p, "Me gustan los sabores cítricos. ¿Qué opciones hay sin sabor a pino?", "es", stream)
+    assert [s["id"] for s in r["recommended_strains"]] == [1]
+    assert r["recommended_strains"][0]["terpenes"] == [{"name": "Pinene"}]
+    assert prompts[0]["cards"][0]["flavors"] == ["Cítricos"]
+    assert "terpenes" not in prompts[0]["cards"][0]
+    set_analysis(p, required_terpenes=["Pinene"], excluded_flavors=["Pino"])
+    await ask(p, "¿Qué opciones tienen Pinene sin sabor a pino?", "es", not stream)
+    assert prompts[-1]["cards"][0]["terpenes"] == ["Pinene"]
+
+
+@pytest.fixture
+def backup_analysis(pipeline):
+    from app.core.analysis_fallback import AnalysisFallback
+
+    backup = AsyncMock()
+    backup.analysis_identity = "synthetic-backup"
+    pipeline.registry.get_analysis_fallback.return_value = AnalysisFallback(provider=backup)
+    return backup.agenerate_structured_response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("lang,query,excluded,answer", [
+    ("en", "Which of these would you suggest without a relaxing effect and why?",
+     "Relaxed", "Oreoz lists Focused."),
+    ("es", "¿Cuál de estas sugieres sin efecto relajante y por qué?",
+     "Relajado", "La ficha de Oreoz indica Concentrado."),
+])
+async def test_recovered_follow_up_keeps_only_eligible_cards_and_saves_once(
+    consultation, backup_analysis, stream, lang, query, excluded, answer,
+):
+    p = consultation
+    before = p.sessions.saved[-1]
+    backup_analysis.return_value = QueryAnalysis(
+        natural_response=".", detected_language=lang, is_follow_up=True, answer_focus="explain",
+        follow_up_intent={"action": "describe"}, excluded_feelings=[excluded],
+    )
+    prompts = record_answer(p, answer)
+    result = await ask(p, query, lang, stream)
+
+    p.llm.agenerate_structured_response.assert_awaited_once()
+    backup_analysis.assert_awaited_once()
+    user_prompt = backup_analysis.await_args.args[1]
+    assert user_prompt == p.llm.agenerate_structured_response.await_args.args[1]
+    assert query in user_prompt and "Cafe Racer" in user_prompt and "Oreoz" in user_prompt
+    p.llm.agenerate_embedding.assert_not_awaited()
+    assert result["filters_applied"]["analysis_source"] == "recovered"
+    assert result["filters_applied"]["is_follow_up"]
+    assert not result["is_fallback"] and not result.get("warnings")
+    assert result["language"] == lang and result["response"] == answer
+    assert [card["id"] for card in result["recommended_strains"]] == [3, 2]
+    assert len(prompts) == 1 and [card["id"] for card in prompts[0]["cards"]] == [3, 2]
+    assert len(p.sessions.saved) == 2  # Seeded history and one new turn.
+    saved = p.sessions.saved[-1]
+    assert saved.get_last_strains() == [3, 2]
+    assert saved.last_search_context == {**before.last_search_context, "excluded_feelings": [excluded]}
+    assert len(saved.conversation_history) == len(before.conversation_history) + 1
+    assert saved.conversation_history[-1]["response"] == answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("lang,query", [
+    ("en", "Which of these has a vanilla flavor?"),
+    ("es", "¿Cuál de estas tiene sabor a vainilla?"),
+])
+async def test_both_analyzers_unavailable_preserve_previous_selection(
+    consultation, backup_analysis, stream, lang, query,
+):
+    p = consultation
+    before = p.sessions.saved[-1]
+    backup_analysis.side_effect = TimeoutError()
+    prompts = record_answer(p, "unexpected")
+    result = await ask(p, query, lang, stream)
+
+    p.llm.agenerate_structured_response.assert_awaited_once()
+    backup_analysis.assert_awaited_once()
+    p.llm.agenerate_embedding.assert_not_awaited()
+    assert result["filters_applied"]["analysis_source"] == "fallback"
+    assert result["filters_applied"]["reason"] == "analysis_unavailable"
+    assert result["is_fallback"] and result["language"] == lang
+    assert not result["recommended_strains"] and not prompts
+    assert result["response"] == QueryAnalysis.unavailable(lang, "timeout").natural_response
+    assert len(p.sessions.saved) == 2
+    saved = p.sessions.saved[-1]
+    assert saved.get_last_strains() == before.get_last_strains()
+    assert saved.last_search_context == before.last_search_context
+    assert len(saved.conversation_history) == len(before.conversation_history) + 1
+    assert saved.conversation_history[-1]["response"] == result["response"]
+
+
+@pytest.mark.asyncio
+async def test_recovered_search_replays_over_stream_without_another_attempt(pipeline, backup_analysis):
+    from uuid import uuid4
+
+    p = pipeline
+    backup_analysis.return_value = QueryAnalysis(natural_response=".", detected_language="en")
+    prompts = record_answer(p, "Example 1 is a hybrid.")
+    p.sessions.aget_completed = AsyncMock(return_value=None)
+    save = AsyncMock(wraps=p.sessions.asave_session_with_backup)
+    p.sessions.asave_session_with_backup = save
+    args = {"query": "Find strains", "session_id": "test", "language": "en", "request_id": uuid4()}
+
+    original = await p.service.aprocess_contextual_query(**args)
+    assert original.filters_applied["analysis_source"] == "recovered" and original.recommended_strains
+    assert save.await_args.kwargs["request_id"] == args["request_id"]
+    p.sessions.aget_completed.return_value = save.await_args.kwargs["response"]
+    events = [event async for event in p.service.aprocess_contextual_query_streaming(**args)]
+    assert events == [{"type": "metadata", "data": original.model_dump(mode="json")}, {"type": "done"}]
+    save.assert_awaited_once()
+    assert len(p.sessions.saved[0].conversation_history) == 1
+    p.llm.agenerate_structured_response.assert_awaited_once()
+    backup_analysis.assert_awaited_once()
+    p.llm.agenerate_embedding.assert_awaited_once()
+    assert len(prompts) == 1

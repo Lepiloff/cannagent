@@ -3,6 +3,7 @@ import re
 from typing import Optional
 
 from app.core.streamlined_analyzer import FollowUpIntent, QueryAnalysis
+from app.core.taxonomy_aliases import canonical_taxonomy_name
 
 
 # Only these complete action labels can skip analysis, never fragments of a free-form question.
@@ -33,6 +34,139 @@ _TAGS = {
     "negatives": ("negatives", "reported side effects", "efectos secundarios descritos"),
     "terpenes": ("terpenes", "terpenes", "terpenos"),
 }
+
+
+def localized_name(tag, language):
+    if tag is None:
+        return None
+    if language == "es" and getattr(tag, "name_es", None):
+        return tag.name_es
+    return getattr(tag, "name_en", None) or getattr(tag, "name", None) or getattr(tag, "name_es", None)
+
+
+def tag_names(tag):
+    return {value.strip().casefold() for key in ("name", "name_en", "name_es")
+            if (value := getattr(tag, key, None))}
+
+
+# Spelling and translation variants only. A lemon note is a related flavor,
+# never proof that the entry carries the broader citrus tag.
+_FLAVOR_KEYS = {
+    "cítrico": "citrus", "cítricos": "citrus", "cítrica": "citrus", "cítricas": "citrus",
+    "citrico": "citrus", "citricos": "citrus", "citrica": "citrus", "citricas": "citrus",
+    "limón": "lemon", "limon": "lemon", "lima": "lime", "naranja": "orange", "pomelo": "grapefruit",
+    "mandarina": "tangerine", "pino": "pine",
+}
+_CITRUS_NOTES = {"lemon", "lime", "orange", "grapefruit", "tangerine", "mandarin"}
+
+
+def flavor_key(term):
+    term = term.strip().casefold()
+    return _FLAVOR_KEYS.get(term, term)
+
+
+def _flavor_list(labels, es):
+    labels = [label.lower() for label in labels]
+    if len(labels) == 1:
+        return labels[0]
+    return ", ".join(labels[:-1]) + (" y " if es else " and ") + labels[-1]
+
+
+def omit_terpenes(query, analysis, preferences, cards):
+    """Keep distinct terpene data available for explicit requests, including Spanish aliases."""
+    preferences = preferences or {}
+    if not analysis or not (analysis.excluded_flavors or preferences.get("excluded_flavors")):
+        return False
+    if (analysis.required_terpenes or preferences.get("required_terpenes")
+            or analysis.answer_focus == "terpenes" or re.search(r"\bterpen\w*", query, re.I)):
+        return False
+    names = {t.name.casefold() for card in cards for t in card.terpenes}
+    return not any(canonical_taxonomy_name("Terpene", word).casefold() in names
+                   for word in re.findall(r"\w+", query))
+
+
+def explain_matches(cards, language, flavors, effects):
+    """Only explain positive traits verified on each card. Absence of a warning earns no credit."""
+    es = language == "es"
+    wanted_notes = {flavor_key(term) for term in flavors}
+    wanted_effects = {term.strip().casefold() for term in effects}
+    matches = []
+    for card in cards:
+        notes = [localized_name(t, language) for t in card.flavors
+                 if any(flavor_key(n) in wanted_notes for n in tag_names(t))]
+        feelings = [localized_name(t, language) for t in card.feelings if wanted_effects & tag_names(t)]
+        if notes or feelings:
+            matches.append((card.name.split(" | ")[0], sorted(notes), sorted(feelings)))
+    if not matches:
+        return ""
+
+    def reason(notes, feelings):
+        parts = []
+        if notes:
+            parts.append(("notas de " if es else "notes of ") + _flavor_list(notes, es))
+        if feelings:
+            labels = ", ".join(feelings)
+            parts.append(f"«{labels}» entre los efectos descritos" if es else
+                         f"“{labels}” among the reported effects")
+        return (" y " if es else " and ").join(parts)
+
+    if len(matches) == 2 and matches[0][1:] == matches[1][1:]:
+        (a, notes, feelings), (b, _, _) = matches
+        why = reason(notes, feelings)
+        lines = [f"Compararía {a} y {b} porque ambas fichas indican {why}." if es else
+                 f"I’d compare {a} and {b} because both entries list {why}."]
+        # A recorded difference can help the user decide between equally good matches.
+        for card, other in ((cards[0], cards[1]), (cards[1], cards[0])):
+            shared = {localized_name(t, language) for t in other.flavors}
+            extra = [note for t in card.flavors if (note := localized_name(t, language))
+                     and note not in shared and note not in notes]
+            if extra:
+                name = card.name.split(" | ")[0]
+                listed = _flavor_list(extra[:2], es)
+                lines.append(f"La ficha de {name} también menciona {listed}." if es else
+                             f"{name} also lists {listed}.")
+    else:
+        lines = [f"De lo que buscas, la ficha de {name} indica {reason(notes, feelings)}." if es else
+                 f"Of the traits you asked for, {name} lists {reason(notes, feelings)}."
+                 for name, notes, feelings in matches]
+    return " ".join(lines)
+
+
+def requests_citrus_note(query, analysis, intent):
+    flavors = analysis.required_flavors or []
+    if len(flavors) != 1 or flavor_key(flavors[0]) != "citrus":
+        return False
+    if re.search(r"\b(?:exact\w*|only|strictly|s[oó]lo|solamente|exclusivamente|[uú]nicamente)\b", query, re.I):
+        return False
+    if intent.action == "filter" and intent.filter_value:
+        # A filter outside the verified criteria must not be silently discarded.
+        if intent.field in ("flavor", "flavors"):
+            return flavor_key(intent.filter_value) == "citrus"
+        return (intent.field in (None, "category")
+                and intent.filter_value.casefold() == (analysis.detected_category or "").casefold())
+    return True
+
+
+def related_citrus_note(cards, language):
+    """Suggest a recorded note without promoting it to an exact catalog match."""
+    es = language == "es"
+    lines = []
+    for card in cards:
+        notes = [localized_name(t, language) for t in card.flavors
+                 if any(flavor_key(n) in _CITRUS_NOTES for n in tag_names(t))]
+        if notes:
+            name = card.name.split(" | ")[0]
+            others = [note for t in card.flavors if (note := localized_name(t, language)) and note not in notes]
+            labels = _flavor_list(notes, es)
+            line = f"La ficha de {name} indica notas de {labels}" if es else f"{name} lists notes of {labels}"
+            if others:
+                line += (", además de " if es else ", plus ") + _flavor_list(others, es)
+            lines.append(line + ".")
+    if not lines:
+        return ""
+    intro = ("No puedo confirmar la etiqueta exacta «cítricos». Estas son las notas afines de la lista."
+             if es else "I can’t confirm an exact match for the citrus tag. Here are the related notes in your list.")
+    return " ".join([intro, *lines])
 
 
 def named_percentage(query):

@@ -35,7 +35,8 @@ from app.core.vector_search_service import VectorSearchService
 from app.core.cached_embedding import CachedEmbeddingProvider
 from app.core.cached_analyzer import CachedQueryAnalyzer
 from app.core.consultation import (
-    action_analysis, action_choices, answer_facts, named_percentage, profile, response_focus,
+    action_analysis, action_choices, answer_facts, explain_matches, flavor_key, localized_name, named_percentage,
+    omit_terpenes, profile, related_citrus_note, requests_citrus_note, response_focus, tag_names,
 )
 from app.core.strain_names import (
     confirmation, criterion_message, name_clarification, name_request, shared_prefix, suggestions,
@@ -67,7 +68,8 @@ _FEELING_ALIASES = {
     "energética": "Energetic", "energéticas": "Energetic", "energético": "Energetic",
     "energía": "Energetic", "energy": "Energetic", "relajado": "Relaxed",
     "relajante": "Relaxed", "relax": "Relaxed", "relaxation": "Relaxed",
-    "creativity": "Creative", "focus": "Focused", "concentración": "Focused",
+    "creativity": "Creative", "creatividad": "Creative", "creativa": "Creative", "creativo": "Creative",
+    "focus": "Focused", "concentración": "Focused",
     "concentracion": "Focused", "concentrarme": "Focused", "concentrarse": "Focused",
     "concentrado": "Focused", "concentrada": "Focused", "enfocarme": "Focused",
     "hambre": "Hungry", "somnolencia": "Sleepy", "dormir": "Sleepy",
@@ -139,6 +141,13 @@ class _Turn:
     generate: bool = False
 
     def prepare_answer(self, query):
+        if self.cards and self.analysis.exclude_negatives and _enabled("CARD_SUMMARIES"):
+            # Keep the safety caveat and all supporting facts together in one local answer.
+            self.generate = False
+            self.filters["side_effect_summary"] = True
+            if self.filters.get("is_follow_up"):
+                self.filters["deterministic_executor"] = True
+            return
         if not (self.cards and (self.filters.get("specific_strain_query") or self.filters.get("is_follow_up"))):
             return
         if not _enabled("CONTEXTUAL_ANSWERS_ENABLED") or self.filters.get("reason") in {"language_switch", "exact"}:
@@ -213,6 +222,7 @@ class SmartRAGService:
             self.llm_interface,
             context_builder=context_builder,
             analysis_provider=registry.get_analysis_provider(),
+            analysis_fallback=registry.get_analysis_fallback(),
             response_provider=registry.get_response_provider(),
             prompt_strategy=registry.get_prompt_strategy(), db_executor=db_executor, timings=self._timings,
         )
@@ -507,22 +517,6 @@ class SmartRAGService:
                                 and _enabled("CONTEXTUAL_ANSWERS_ENABLED")):
                             preferences = await run_db(service._previous_goals, session.last_search_context, turn.cards)
                     # No open DB transaction while the browser reads the answer.
-                    if turn.cards and turn.analysis.exclude_negatives and _enabled("CARD_SUMMARIES"):
-                        # A missing side-effect tag is not evidence that the effect
-                        # cannot occur. Explain that limit without a generated promise.
-                        turn.generate = False
-                        response.filters_applied["side_effect_summary"] = True
-                        notice = (
-                            "He filtrado las fichas que mencionan los efectos adversos que quieres evitar. "
-                            "Los datos pueden estar incompletos y cada persona puede reaccionar de forma distinta."
-                            if response.language == "es" else
-                            "I filtered out entries that list the side effects you want to avoid. "
-                            "Reports can be incomplete, and individual reactions vary."
-                        )
-                        cards = response.recommended_strains
-                        if not turn.filters.get("specific_strain_query"):
-                            cards = cards[:2]
-                        response.response = notice + "\n\n" + self._card_summary(cards, response.language)
                     send_metadata = not streaming or not turn.analysis.is_search_query
                     if not send_metadata:
                         payload = response.model_dump(mode="json")
@@ -534,7 +528,8 @@ class SmartRAGService:
                     if turn.generate:
                         chunks = []
                         with timings.stage("generation"):
-                            async for text in service._generate(query, response, streaming, session, preferences):
+                            async for text in service._generate(query, response, streaming, session, preferences,
+                                                                analysis=turn.analysis):
                                 if not chunks and streaming:
                                     timings.since_start("first_text")
                                 chunks.append(text)
@@ -596,10 +591,16 @@ class SmartRAGService:
                 goals["matching_all_listed_traits"] = matches
         return goals
 
-    async def _generate(self, query: str, response: ChatResponse, streaming: bool, session=None, preferences=None):
+    async def _generate(self, query: str, response: ChatResponse, streaming: bool, session=None, preferences=None,
+                        *, analysis=None):
         lang = response.language
         cards = response.recommended_strains
         data = self._build_strain_info(cards)
+        # A terpene is not evidence of flavor. Keep it on the displayed card
+        # and in requests that actually ask about terpenes.
+        if omit_terpenes(query, analysis, preferences, cards):
+            for item in data:
+                item.pop("terpenes", None)
         if session and response.filters_applied.get("is_follow_up") and _enabled("CONTEXTUAL_ANSWERS_ENABLED"):
             positions = {sid: index for index, sid in enumerate(session.get_last_strains(), 1)}
             for item in data:
@@ -782,7 +783,8 @@ class SmartRAGService:
             if contextual and analysis.is_follow_up and not previous and not analysis.specific_strain_names:
                 return self._missing_selection(analysis)
             if analysis.is_follow_up and previous:
-                follow_up = await run_db(self._follow_up, query, analysis, previous, scoped)
+                follow_up = await run_db(self._follow_up, query, analysis, previous, scoped,
+                                         session.last_search_context)
                 if follow_up:
                     if shortcut:
                         follow_up.filters["reason"] = "session_action"
@@ -982,10 +984,12 @@ class SmartRAGService:
                              ("helps_with", analysis.required_helps_with), ("terpenes", analysis.required_terpenes)):
             if not terms:
                 continue
-            labels = {str(getattr(tag, key, "") or "").casefold()
-                      for tag in getattr(card, field) for key in ("name", "name_en", "name_es")}
+            labels = {name for tag in getattr(card, field) for name in tag_names(tag)}
             # Fuzzy taxonomy matches and substring hits cannot prove an exact card's attributes.
             wanted = cls._attribute_aliases(terms, field)
+            if field == "flavors":
+                labels = {flavor_key(name) for name in labels}
+                wanted = [flavor_key(term) for term in wanted]
             if field == "terpenes":
                 wanted = [canonical_taxonomy_name("Terpene", name) for name in wanted]
             matches = [term.strip().casefold() in labels for term in wanted if term.strip()]
@@ -1004,7 +1008,27 @@ class SmartRAGService:
         analysis.suggested_follow_ups = []
         return _Turn(analysis, [], {"is_follow_up": True, "outcome": "selection_unresolved"})
 
-    def _follow_up(self, query, analysis, previous, scoped=False):
+    def _related_flavor(self, query, analysis, intent, previous, context):
+        # An alternative is text only. Preserve the actual list, positions and
+        # search context until the user chooses to change the requirement.
+        if not requests_citrus_note(query, analysis, intent):
+            return ""
+        try:
+            prior = QueryAnalysis(natural_response=".", **{
+                k: context[k] for k in ("excluded_flavors", "excluded_feelings", "exclude_negatives")
+                if context and context.get(k)
+            })
+        except ValueError:
+            return ""
+        if any(flavor_key(term) == "citrus" for a in (analysis, prior) for term in a.excluded_flavors or []):
+            return ""
+        other = analysis.model_copy(update={"required_flavors": None})
+        eligible = [card for card in previous
+                    if not self._excluded(card, prior) and not self._excluded(card, other)
+                    and not self._missing_criterion(card, other, query)]
+        return related_citrus_note(eligible, analysis.detected_language)
+
+    def _follow_up(self, query, analysis, previous, scoped=False, context=None):
         if _enabled("NAME_ASSIST_ENABLED") and len(analysis.specific_strain_names or []) <= 1:
             request = name_request(query)
             if (request and (request.flavor or request.category)
@@ -1057,6 +1081,13 @@ class SmartRAGService:
                     if not missing:
                         matches.append(card)
                 if not matches:
+                    if not intent.strain_indices and not names:
+                        hint = self._related_flavor(query, analysis, intent, previous, context)
+                        if hint:
+                            analysis.natural_response = hint
+                            analysis.suggested_follow_ups = []
+                            return _Turn(analysis, [], {"is_follow_up": True, "outcome": "no_matches",
+                                                        "related_flavor": True})
                     if len(previous) == 1:
                         analysis.natural_response = criterion_message(analysis.detected_language, previous[0], missing)
                     else:
@@ -1253,8 +1284,9 @@ class SmartRAGService:
                 if any(_matches_any(tag, terms) for tag in (getattr(strain, relation, None) or [])):
                     return True
         if flavors_lower:
+            excluded_keys = {flavor_key(term) for term in flavors_lower}
             for f in (strain.flavors or []):
-                if _matches_any(f, flavors_lower):
+                if _matches_any(f, flavors_lower) or any(flavor_key(n) in excluded_keys for n in tag_names(f)):
                     return True
         return False
 
@@ -1672,7 +1704,26 @@ class SmartRAGService:
         compact_strains = self._build_compact_strains(strains, language=analysis.detected_language)
         reason = filters_applied.get("reason")
         contextual = _enabled("CONTEXTUAL_ANSWERS_ENABLED")
-        if filters_applied.get("fact"):
+        if filters_applied.get("side_effect_summary"):
+            notice = (
+                "He filtrado las fichas que mencionan los efectos adversos que quieres evitar. "
+                "Los datos pueden estar incompletos y cada persona puede reaccionar de forma distinta."
+                if analysis.detected_language == "es" else
+                "I filtered out entries that list the side effects you want to avoid. "
+                "Reports can be incomplete, and individual reactions vary."
+            )
+            named = filters_applied.get("specific_strain_query")
+            why = ""
+            if contextual and not named:
+                why = explain_matches(
+                    strains[:2], analysis.detected_language,
+                    self._attribute_aliases(analysis.required_flavors or [], "flavors"),
+                    self._attribute_aliases(analysis.required_effects or [], "feelings"),
+                )
+            facts = why or self._card_summary(compact_strains if named else compact_strains[:2],
+                                              analysis.detected_language)
+            response_text = notice + "\n\n" + facts
+        elif filters_applied.get("fact"):
             response_text = answer_facts(compact_strains, filters_applied["fact"], analysis.detected_language)
         elif len(compact_strains) == 1 and reason == "exact" and contextual:
             response_text = profile(compact_strains[0], analysis.detected_language)
@@ -1687,6 +1738,8 @@ class SmartRAGService:
         if analysis.failure_reason:
             source = "fallback"
             response_filters["reason"] = "analysis_unavailable"
+        elif analysis.recovered:
+            source = "recovered"
         elif response_filters.get("reason") in (
             "quick_pre_filter", "commerce", "security", "exact", "language_switch", "catalog_unavailable",
             "preset", "name_lookup", "session_action",
@@ -1729,17 +1782,6 @@ class SmartRAGService:
 
         lang = language if language in ("en", "es") else "en"
 
-        def localized_taxonomy_name(obj: Any) -> Optional[str]:
-            """
-            Taxonomy models (Feeling/Flavor/HelpsWith/Negative) имеют поля name/name_en/name_es.
-            Для UI возвращаем name в нужной локали, иначе fallback на доступное значение.
-            """
-            if obj is None:
-                return None
-            if lang == "es":
-                return getattr(obj, "name_es", None) or getattr(obj, "name_en", None) or getattr(obj, "name", None)
-            return getattr(obj, "name_en", None) or getattr(obj, "name", None) or getattr(obj, "name_es", None)
-        
         compact_strains = []
         for strain in strains:
             # Очистка имени
@@ -1747,25 +1789,25 @@ class SmartRAGService:
 
             feelings = []
             for f in (strain.feelings or []):
-                feeling_name = localized_taxonomy_name(f)
+                feeling_name = localized_name(f, lang)
                 if feeling_name:
                     feelings.append(CompactFeeling(name=feeling_name))
 
             helps_with = []
             for h in (strain.helps_with or []):
-                helps_name = localized_taxonomy_name(h)
+                helps_name = localized_name(h, lang)
                 if helps_name:
                     helps_with.append(CompactHelpsWith(name=helps_name))
 
             negatives = []
             for n in (strain.negatives or []):
-                negative_name = localized_taxonomy_name(n)
+                negative_name = localized_name(n, lang)
                 if negative_name:
                     negatives.append(CompactNegative(name=negative_name))
 
             flavors = []
             for fl in (strain.flavors or []):
-                flavor_name = localized_taxonomy_name(fl)
+                flavor_name = localized_name(fl, lang)
                 if flavor_name:
                     flavors.append(CompactFlavor(name=flavor_name))
             

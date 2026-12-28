@@ -242,8 +242,10 @@ class GroqLLM(AnalysisProvider, ResponseProvider):
         temperature = float(os.getenv('ANALYSIS_TEMPERATURE', '0.2'))
 
         self.analysis_model_name = model
+        self.strict_schema = model.startswith("openai/gpt-oss-") or model == "qwen/qwen3.8-27b"
+        self.reasoning_effort = "none" if model == "qwen/qwen3.8-27b" else "low"
         self.analysis_identity = ("groq", model, temperature,
-                                  os.getenv("ANALYSIS_MAX_TOKENS", "1024"))
+                                  os.getenv("ANALYSIS_MAX_TOKENS", "1024"), "strict-v2" if self.strict_schema else "")
         self._model = ChatGroq(
             model=model,
             groq_api_key=api_key,
@@ -255,7 +257,7 @@ class GroqLLM(AnalysisProvider, ResponseProvider):
 
     def _get_structured_model(self, output_schema: type):
         if output_schema not in self._structured_cache:
-            if self.analysis_model_name.startswith("openai/gpt-oss-"):
+            if self.strict_schema:
                 from langchain_core.runnables import RunnableLambda
                 schema = output_schema.model_json_schema()
                 # Strict JSON Schema requires all keys, including nullable ones.
@@ -266,20 +268,27 @@ class GroqLLM(AnalysisProvider, ResponseProvider):
                         for field in obj["properties"].values():
                             field.pop("default", None)
                 model = self._model.bind(
-                    reasoning_effort="low",
+                    reasoning_effort=self.reasoning_effort,
                     response_format={
                         "type": "json_schema",
                         "json_schema": {"name": output_schema.__name__, "strict": True,
                                         "schema": schema},
                     },
                 )
-                structured = model | RunnableLambda(
-                    lambda msg: output_schema.model_validate_json(msg.content)
-                )
+                structured = model | RunnableLambda(lambda msg: self._validate_output(output_schema, msg.content))
             else:
                 structured = self._model.with_structured_output(output_schema)
             self._structured_cache[output_schema] = structured
         return self._structured_cache[output_schema]
+
+    @staticmethod
+    def _validate_output(output_schema, content):
+        # Reject truncated objects before Pydantic defaults can quietly drop exclusions.
+        parsed = output_schema.model_validate_json(content, strict=True, extra="forbid")
+        for obj in (parsed, getattr(parsed, "follow_up_intent", None)):
+            if obj is not None and obj.model_fields_set != type(obj).model_fields.keys():
+                raise ValueError("Incomplete Groq structured output")
+        return parsed
 
     # -- AnalysisProvider --
 
