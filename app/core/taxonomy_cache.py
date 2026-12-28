@@ -102,15 +102,19 @@ class TaxonomyCache(ITaxonomyCache):
     def __init__(
         self,
         repository: ITaxonomyRepository,
-        redis_client: Optional["redis.Redis"] = None
+        redis_client: Optional["redis.Redis"] = None,
+        *,
+        request_scoped: bool = False,
     ):
         """
         Args:
             repository: Taxonomy repository for data access
             redis_client: Redis client for caching (optional for graceful degradation)
+            request_scoped: Reuse the same two snapshots only for a single chat turn.
         """
         self.repository = repository
         self.redis = redis_client
+        self._request_scoped = request_scoped
         self._in_memory_cache: Dict[str, Dict[str, Any]] = {}
 
         logger.info("TaxonomyCache initialized")
@@ -131,6 +135,8 @@ class TaxonomyCache(ITaxonomyCache):
             Taxonomy dict (never None, always returns data)
         """
         cache_key = self.CACHE_KEY_EN if language == "en" else self.CACHE_KEY_ES
+        if self._request_scoped and cache_key in self._in_memory_cache:
+            return self._in_memory_cache[cache_key]
 
         # Step 1: Try Redis cache
         if self.redis:
@@ -138,7 +144,10 @@ class TaxonomyCache(ITaxonomyCache):
                 cached_data = self.redis.get(cache_key)
                 if cached_data:
                     logger.debug(f"Taxonomy cache HIT (Redis) for language={language}")
-                    return json.loads(cached_data)
+                    taxonomy = json.loads(cached_data)
+                    if self._request_scoped:
+                        self._in_memory_cache[cache_key] = taxonomy
+                    return taxonomy
             except Exception as e:
                 logger.warning(f"Redis cache read failed: {e}")
                 # Continue to fallback

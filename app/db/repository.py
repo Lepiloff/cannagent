@@ -26,6 +26,27 @@ class StrainRepository:
         """Alias for get_strain() for compatibility with RAGService"""
         return self.get_strain(strain_id)
 
+    def similar_names(self, term: str) -> Optional[List[str]]:
+        """Return active spelling candidates, or None to defer to the normal analyzer."""
+        key = term.lower()
+        checks = []
+        for model in (Feeling, Flavor, Negative, HelpsWith, Terpene):
+            labels = [model.name] if model is Terpene else [model.name, model.name_en, model.name_es]
+            checks.append(self.db.query(model.id).filter(or_(*(func.lower(c) == key for c in labels))).exists())
+        # "happy" and "lemon" are search criteria. Also avoid aborting a transaction
+        # in installations that have pgvector but no pg_trgm.
+        unavailable = func.to_regprocedure("similarity(text,text)").is_(None)
+        if self.db.query(or_(unavailable, *checks)).scalar():
+            return None
+
+        name = StrainModel.name
+        score = func.similarity(func.lower(name), key)
+        rows = (self.db.query(name)
+                .filter(StrainModel.active.is_(True))
+                .order_by(score.desc(), name, StrainModel.id)
+                .limit(16).all())
+        return [row.name for row in rows]
+
     def get_strains(self, skip: int = 0, limit: int = 100) -> List[StrainModel]:
         """Получение списка штаммов"""
         return self.db.query(StrainModel).filter(StrainModel.active == True).offset(skip).limit(limit).all()
